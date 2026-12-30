@@ -320,8 +320,9 @@
 
   // 글에서 부른 이름 찾기. 허브와 같은 규칙이다(허브가 준 이름표를 쓴다). 미리 보기용이고, 실제 판단은 허브가 한다.
   const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 허브의 mentionsIn과 같은 규칙이다(받는 사람 미리 보기가 허브의 배정과 어긋나지 않게). 한글 이름은 글머리이거나 앞 글자가 글자·숫자가 아닐 때만 맞춘다.
   function mentionsIn(text, agents) {
-    const s = String(text ?? "").toLowerCase();
+    const s = String(text ?? "").normalize("NFC").toLowerCase();
     const hits = [];
     for (const a of agents) {
       const m = a.mention || { bare: [String(a.name || "").toLowerCase(), a.id], at: [] };
@@ -329,7 +330,7 @@
       for (const name of m.bare) {
         if (!name) continue;
         const ascii = /^[\x20-\x7e]+$/.test(name);
-        const r = new RegExp(ascii ? `(?:^|[^a-z0-9])@?${escapeRe(name)}(?![a-z0-9])` : `@?${escapeRe(name)}`).exec(s);
+        const r = (ascii ? new RegExp(`(?:^|[^a-z0-9])@?${escapeRe(name)}(?![a-z0-9])`) : new RegExp(`(?:^|[^\\p{L}\\p{N}])@?${escapeRe(name)}`, "u")).exec(s);
         if (r && (at < 0 || r.index < at)) at = r.index;
       }
       for (const name of m.at) {
@@ -1118,6 +1119,12 @@
   // 말이 끝나고 3초가 지나면 저절로 보낸다(설정에서 끌 수 있다). 그 전에 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.
   // 잘못 알아들은 말이 그대로 지시가 되지 않게, 세는 동안 글 칸의 글과 남은 시간을 보여 준다.
   const speechOf = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  // 이 브라우저의 음성 입력이 무엇을 할 수 있는지(설정 화면의 진단 줄). 인식 품질을 높일 방법을 고를 때 본다. 동작은 바꾸지 않는다.
+  function speechCaps() {
+    const proto = (speechOf() || {}).prototype || {};
+    const has = (ok) => (ok ? "됨" : "안 됨");
+    return `이름 힌트 ${has(typeof window.SpeechRecognitionPhrase === "function" && "phrases" in proto)}, 기기 안에서 인식 ${has("processLocally" in proto)}, 후보 여러 개 받기 ${has("maxAlternatives" in proto)}`;
+  }
   // base: 이번 듣기를 시작할 때 글 칸에 있던 글. said: 이번 듣기에서 들은 말. drop: 끄면서 뒤에 오는 말은 버리기로 했다.
   // noauto: 내가 끈 것이 아니다(답 읽어 주기, 화면 떠남). 하던 말은 글 칸에 남기되 저절로 보내지 않는다.
   // counted: 이번에 들은 말로 이미 한 번 세기 시작했다. again: 말소리가 들려 세기를 멈췄다(알아들은 말 없이 끝나면 다시 센다).
@@ -2198,6 +2205,45 @@
         ],
       ];
     },
+    // 비서를 부르는 다른 말(별칭) 적기. 음성 입력이 이름을 다르게 받아 적을 때 그 말을 넣는다. 관제 탭에서 연다.
+    aliasedit(room, s) {
+      const a = agentOf(s.agent);
+      if (!a) return ["별칭 적기", [hint("없는 에이전트다.")]];
+      const key = `aliases:${a.id}`;
+      const init = (a.aliases || []).join(", ");
+      const done = () => {
+        S.drafts.delete(key);
+        closeSheet();
+      };
+      const save = () => {
+        const aliases = [
+          ...new Set(
+            String(draft(key, init))
+              .split(/[,\n]/)
+              .map((l) => l.replace(/\s+/g, " ").trim().toLowerCase())
+              .filter(Boolean),
+          ),
+        ];
+        if (aliases.length > 10) return toast(`별칭은 10개까지 적는다 (지금 ${aliases.length}개)`, true);
+        const bad = aliases.find((n) => n.length < 2 || n.length > 20);
+        if (bad) return toast(`이 말을 고친다: ${bad}\n별칭은 2~20자로 적는다`, true);
+        // 허브가 정리해 저장한 목록을 그대로 보여 준다(자기 이름과 겹치는 말, 앞의 @는 허브가 뺀다. 빈칸으로만 띄어 쓴 말은 한 개로 저장된다).
+        const saved = (r) => {
+          const list = (r && r.aliases) || aliases;
+          return list.length ? `${a.name}의 별칭 ${list.length}개: ${list.join(", ")}` : `${a.name}의 별칭을 비웠다`;
+        };
+        act(() => post("agent", { id: a.id, aliases }), saved).then((r) => r && done());
+      };
+      return [
+        `${a.name}의 별칭`,
+        [
+          hint(`음성 입력이 이 비서의 이름(${a.name})을 다르게 받아 적을 때 그 말을 적는다. 여러 개는 쉼표나 줄바꿈으로 나눈다(빈칸으로만 띄어 쓰면 한 개의 말로 저장된다). 글에서 이 말로 시작하는 낱말이 나오면 이 비서를 부른 것으로 본다(앞말에 붙여 쓰면 알아보지 못한다).`),
+          h("textarea", { rows: 3, value: draft(key, init), key, disabled: !isFull(), placeholder: "예) 미즈, 뮤주", "aria-label": `${a.name}의 별칭`, ...bind(key) }),
+          hint("흔히 쓰는 낱말이나 다른 낱말의 앞머리가 되는 말은 넣지 않는다(그 말로 시작하는 낱말이 든 글이 모두 이 비서에게 간다). 다른 비서의 이름과 겹치는 말은 저장되지 않는다. 저장하면 목록 전체가 이 내용으로 바뀐다."),
+          isFull() ? h("div", { class: "row" }, h("button", { class: "primary grow", type: "button", text: "저장", onclick: save }), h("button", { type: "button", text: "닫기", onclick: done })) : hint("고치는 것은 폰이나 집 PC에서 한다."),
+        ],
+      ];
+    },
   };
 
   let sheetFrom = null; // 창을 열기 전에 초점이 있던 곳. 닫으면 그리로 돌아간다
@@ -2221,6 +2267,7 @@
   // 창을 떠날 때 치울 것. 스킬 적기 창에서 쓰다 만 글은 남기지 않는다(다음에 열면 그때의 목록에서 다시 시작한다).
   function leaveSheet(s) {
     if (s && s.type === "skilledit") S.drafts.delete(`skills:${s.agent}`);
+    if (s && s.type === "aliasedit") S.drafts.delete(`aliases:${s.agent}`);
   }
   function renderSheet() {
     const root = $("sheet");
@@ -2277,10 +2324,13 @@
 
   // ---------- 탭: 관제 ----------
 
-  const toggle = (on, fn, offText = "끔") => h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", text: on ? "켬" : offText, "aria-pressed": String(!!on), disabled: !isFull(), onclick: fn });
+  // label을 주면 화면 읽기 프로그램이 그 이름으로 읽는다(한 줄에 켬/끔 단추가 둘 이상일 때 구분하려는 것).
+  const toggle = (on, fn, offText = "끔", label = "") => h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", text: on ? "켬" : offText, "aria-pressed": String(!!on), ...(label ? { "aria-label": label } : {}), disabled: !isFull(), onclick: fn });
 
   function viewControl() {
     const d = S.data;
+    // 주기 확인 스위치와 별칭은 허브 0.4.1부터 있다. 예전 허브에 붙었으면 그 칸을 그리지 않는다.
+    const tuned = d.agents.some((a) => a.watch !== undefined);
     const agents = h(
       "section",
       {},
@@ -2291,7 +2341,7 @@
         h(
           "table",
           { class: "wide" },
-          h("tr", {}, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", "전체 스위치"].map((t) => h("th", { text: t }))),
+          h("tr", {}, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", ...(tuned ? ["별칭", "주기 확인"] : []), "전체 스위치"].map((t) => h("th", { text: t }))),
           d.agents.map((a) =>
             h(
               "tr",
@@ -2302,12 +2352,20 @@
               h("td", { class: "num", text: a.checks_last_hour === undefined ? "-" : `${a.checks_last_hour}회` }),
               h("td", { class: "num", text: a.tasks_today === undefined ? "-" : `${a.tasks_today}${a.daily_cap ? ` / ${a.daily_cap}` : ""}건` }),
               h("td", { class: "num" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 스킬 목록 보기·고치기`, text: `${(a.skills || []).length}개`, onclick: () => openSheet({ type: "skilledit", agent: a.id, free: true }) }) : `${(a.skills || []).length}개`),
-              h("td", {}, toggle(a.enabled, () => confirm(`${a.name}: 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`))),
+              tuned ? h("td", { class: "num" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 별칭 보기·고치기`, "aria-label": `${a.name}의 별칭 ${(a.aliases || []).length}개, 보기·고치기`, text: (a.aliases || []).length ? `${a.aliases.length}개` : "없음", onclick: () => openSheet({ type: "aliasedit", agent: a.id, free: true }) }) : `${(a.aliases || []).length}개`) : null,
+              tuned ? h("td", {}, toggle(!!a.watch, () => act(() => post("agent", { id: a.id, watch: !a.watch }), `${a.name}: 주기 확인을 ${a.watch ? "껐다" : "켰다"}`), "끔", `${a.name} 주기 확인`)) : null,
+              h("td", {}, toggle(a.enabled, () => confirm(`${a.name}: 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`), "끔", `${a.name} 전체 스위치`)),
             ),
           ),
         ),
       ),
-      hint(`상태는 마지막 확인 시각으로 정한다. 약속한 간격의 2배 안이면 정상, 5배 안이면 지연, 넘으면 끊김.${d.calls_last_hour === undefined ? "" : ` 최근 1시간 허브 기록 ${d.calls_last_hour}건.`}`),
+      hint(
+        tuned
+          ? "상태는 마지막 확인 시각으로 정한다. 약속한 간격의 2배 안이면 정상이다. 주기 확인을 켠 비서는 그 뒤 5배까지 지연, 넘으면 끊김으로 보고 알림을 보낸다. 주기 확인을 끈 비서는 부를 때만 일하는 비서로 보아, 조용해도 대기로 두고 알리지 않는다. 비서에게 반복 확인을 시켰을 때만 켠다."
+          : "상태는 마지막 확인 시각으로 정한다. 약속한 간격의 2배 안이면 정상, 5배 안이면 지연, 넘으면 끊김.",
+      ),
+      tuned ? hint("별칭은 음성 입력이 비서의 이름을 다르게 받아 적을 때 그 말을 넣어 두는 칸이다(예: 뮤즈를 '미즈'로).") : null,
+      d.calls_last_hour === undefined ? null : hint(`최근 1시간 허브 기록 ${d.calls_last_hour}건.`),
     );
     const rooms = d.rooms.map((r) => {
       const seat = (a) => {
@@ -2461,7 +2519,7 @@
       h("h2", { text: "말로 주고받기" }),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "말이 끝나면 3초 뒤 자동으로 보내기" }), hint("마이크로 말했을 때만 해당한다. 3초를 세는 동안 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.")), prefBtn(PREF.autosend, () => (setPref("autosend", !PREF.autosend), disarm(), render(true)))),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "답 읽어 주기" }), hint("열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다. 진행 글과 긴 본문은 읽지 않는다. 승인과 거절은 화면에서만 한다.")), prefBtn(PREF.speak, () => toggleSpeak(null))),
-      speechOf() ? null : hint("이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."),
+      speechOf() ? hint(`음성 입력 진단(이 기기): ${speechCaps()}. 음성이 비서의 이름을 다르게 받아 적으면 관제 탭의 별칭에 그 말을 넣는다.`) : hint("이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."),
       synth() ? null : hint("이 브라우저는 글을 소리로 읽어 주지 못한다."),
       hint("이 설정은 이 기기에만 적용된다. 비서와 직접 통화한 내용은 그 비서의 앱이 끝난 뒤에 대화에 남긴다."),
     );

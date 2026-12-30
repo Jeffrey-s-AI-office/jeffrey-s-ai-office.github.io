@@ -16,7 +16,7 @@
   const FINE = matchMedia("(pointer: fine)");
   // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
   // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
-  const APP_VERSION = "0.4.1-4";
+  const APP_VERSION = "0.4.1-5";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -2751,6 +2751,12 @@
   // 제한 시간은 직접 잰다(AbortSignal.timeout이 없는 브라우저에서도 끊기게). 하나라도 받지 못하면 나머지 요청도 끊는다.
   const REFRESH_WAIT_MS = 10000;
   let refreshing = false;
+  // 폰에 설치한 앱에서는 받아 두기만 하고 앱 안에서 다시 열지 않는다. 삼성 인터넷은 앱 안에서 화면을 다시 열면 높이를 잘못 잡아 아래가 잘린다
+  // (2026-12-30 폰에서 확인. 앱을 닫았다가 열면 바르다). 새 화면은 앱을 닫았다가 열 때 나온다.
+  const APP_MODE = matchMedia("(display-mode: standalone)");
+  // 펜이 있는 폰은 정밀한 포인터가 있다고 답할 수 있어 안드로이드인지도 본다.
+  const stays = () => APP_MODE.matches && (!FINE.matches || /Android/i.test(navigator.userAgent));
+  let newer = ""; // 받아 두었지만 아직 열지 않은 화면의 판
   const unsaved = () => {
     const out = [];
     if (S.minted) out.push("방금 만든 열쇠");
@@ -2773,18 +2779,20 @@
     // 단추를 눌러 허브의 답을 기다리는 중이거나 메시지를 보내는 중이면 시작하지 않는다.
     // (답을 받기 전에 다시 열면 새 열쇠를 볼 수 없고, 보내던 글은 글 칸에도 대화에도 남지 않는다.)
     if (acting.size || sending) return toast("방금 누른 것을 처리하는 중이다. 끝난 뒤에 다시 누른다");
-    const before = unsaved();
+    const stay = stays();
+    const before = stay ? [] : unsaved(); // 다시 열지 않으면 사라지는 것도 없다
     if (before.length && !askLose(before)) return;
     refreshing = true;
     toast("화면을 새로 받는 중이다");
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), REFRESH_WAIT_MS);
+    let files;
     try {
-      await Promise.all(
+      files = await Promise.all(
         ["./", "app.js", "app.css", "config.js"].map(async (u) => {
           const r = await fetch(u, { cache: "reload", signal: ctl.signal });
           if (!r.ok) throw new Error(u);
-          await r.arrayBuffer();
+          return r.text();
         }),
       );
     } catch {
@@ -2793,6 +2801,16 @@
       return toast("화면 파일을 받지 못했다. 인터넷 연결을 확인하고 다시 누른다", true);
     } finally {
       clearTimeout(timer);
+    }
+    if (stay) {
+      refreshing = false;
+      const got = (files[1].match(/const APP_VERSION = "([^"]+)"/) || [])[1] || "";
+      const gotCss = (files[2].match(/--app-version:\s*"([^"]+)"/) || [])[1] || "";
+      // 올린 직후에는 서버가 파일마다 다른 판을 줄 수 있다. 짝이 맞지 않으면 받아 두었다고 하지 않는다.
+      if (!got || got !== gotCss) return toast("화면 파일이 아직 다 올라오지 않았다. 몇 분 뒤 다시 누른다", true);
+      newer = got === APP_VERSION && sameVersion() ? "" : got;
+      if (S.data && S.tab === "settings" && !S.sheet) render(true); // 다른 화면에서 쓰던 글의 한글 조합을 끊지 않게 설정 탭에서만
+      return toast(newer ? `새 화면(${newer})을 받아 두었다. 앱을 완전히 닫았다가 다시 열면 바뀐다` : `이미 최신 화면이다 (화면 버전 ${APP_VERSION})`);
     }
     // 받는 사이에 처리 중인 일이나 사라질 것이 새로 생겼으면 다시 묻거나 멈춘다. 받은 파일은 다음에 열 때 쓰인다.
     const added = unsaved().filter((x) => !before.includes(x));
@@ -2829,6 +2847,7 @@
       me.role === "full" ? null : hint("제한 기기에서는 보기, 메시지 보내기, 답하기, 내보내기가 된다. 스위치, 초대, 방 지침, 열쇠, 기기 관리는 폰이나 집 PC에서 한다."),
       hint(`화면 버전 ${APP_VERSION} · 허브 버전 ${S.data.version || "-"}`),
       sameVersion() ? null : hint(`화면 파일의 판이 서로 다르다(꾸밈 파일: ${cssVersion() || "예전 판"}). '화면 새로 받기'를 누른다.`),
+      newer ? h("p", { class: "who", text: `새 화면(${newer})을 받아 두었다. 최근 앱 목록에서 AI Office를 밀어 닫고 다시 연다. 보내지 않은 글, 붙여 둔 파일, 방금 만든 열쇠는 닫으면 사라진다.` }) : null,
       hint(`화면 크기 진단: ${sizeReport()}`),
       h("div", { class: "row" }, h("button", { type: "button", text: "화면 새로 받기", title: "웹앱 화면 파일을 서버에서 다시 받는다", onclick: refreshApp }), h("button", { class: "danger", text: "이 기기 연결 끊기", onclick: () => confirm("이 기기의 연결을 끊을까? 다시 쓰려면 연결 코드가 필요하다.") && post("device-revoke", { self: true }).then(() => disconnect("이 기기의 연결을 끊었다"), (e) => toast(e.message, true)) })),
     );

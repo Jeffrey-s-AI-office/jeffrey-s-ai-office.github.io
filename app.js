@@ -1,33 +1,72 @@
-// AI Office 웹앱 (1단계). 허브의 기기 문만 쓴다. 에이전트가 쓴 글은 항상 글자 그대로 넣는다(HTML로 풀지 않는다).
+// AI Office 웹앱 (채팅방 방식). 허브의 기기 문만 쓴다. 에이전트가 쓴 글은 항상 글자 그대로 넣는다(HTML로 풀지 않는다).
 "use strict";
 (() => {
+  // 다른 페이지 안에 끼워 넣은 채로는 열지 않는다(보이지 않는 틀 위에서 단추를 누르게 하는 속임을 막는다).
+  if (window.top !== window.self) {
+    document.body.replaceChildren("이 화면은 다른 페이지 안에서는 열리지 않는다.");
+    return;
+  }
   const CFG = window.OFFICE_CONFIG || {};
   const LOCAL = ["127.0.0.1", "localhost"].includes(location.hostname);
   const HUB = String(LOCAL ? location.origin : CFG.hub || "").replace(/\/+$/, "");
   const $ = (id) => document.getElementById(id);
+  // 두 칸 배치(왼쪽에 방 목록, 오른쪽에 대화)를 쓰는 폭. app.css의 기준(640px)과 같아야 한다.
+  // 폭만 본다. 자판이 올라와 높이가 줄어도 배치는 바뀌지 않는다.
+  const WIDE = matchMedia("(min-width: 640px)");
+  const FINE = matchMedia("(pointer: fine)");
+  const stored = (key, fallback) => {
+    try {
+      return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
 
   const S = {
     token: localStorage.getItem("office.device") || "",
-    tab: "room",
-    room: localStorage.getItem("office.room") || "personal",
+    tab: "chat",
+    room: null, // 열려 있는 방. 좁은 화면에서는 null이면 방 목록이 보인다
     data: null,
     tasks: [],
     asks: [],
     notes: [],
     devices: [],
     rev: "",
+    stamp: 0, // 업무·질문·글 목록이 바뀔 때마다 오른다
+    skew: 0, // 허브 시계와 이 기기 시계의 차이
     online: false,
     error: "",
     drafts: new Map(), // 쓰다 만 글. 화면을 다시 그려도 남는다
-    openCards: new Set(),
+    picked: new Map(), // 방마다 직접 고른 받는 사람
+    replyTo: new Map(), // 방마다 답장할 메시지 번호
+    urgent: new Map(),
+    grade: new Map(),
+    plus: false,
+    sheet: null,
+    expanded: new Set(),
+    read: stored("office.read", {}), // 방마다 마지막으로 읽은 시각
     minted: null, // 방금 만든 비서 연결 열쇠. 2분 뒤 지운다
     pair: null,
-    ui: 0,
-    uiSeen: -1,
     sig: "",
+    files: [], // 방에 올라온 파일(메시지에 붙은 것). 지워진 파일은 이름만 남는다
+    storage: null, // 파일 저장 공간의 한도와 사용량. 허브가 파일을 지원하지 않으면 null이다
+    attach: new Map(), // 방마다 보내려고 붙여 둔 파일
     composing: false, // 한글을 조합하는 중
     busyUntil: 0, // 이 시각까지는 쓰는 중으로 본다
   };
+  // 연결이 끊겨 화면을 새로 열었으면, 끊기면서 남긴 말을 보여 준다.
+  try {
+    S.error = sessionStorage.getItem("office.bye") || "";
+    sessionStorage.removeItem("office.bye");
+  } catch {
+    // 저장소를 못 쓰는 브라우저다. 말 없이 연결 화면을 연다.
+  }
+  // 이 기기에만 두는 설정. autosend: 말이 끝나면 3초 뒤에 보낸다. speak: 새로 온 답을 소리로 읽는다.
+  const PREF = { autosend: stored("office.autosend", true) !== false, speak: stored("office.speak", false) === true };
+  function setPref(key, on) {
+    PREF[key] = on;
+    localStorage.setItem(`office.${key}`, JSON.stringify(on));
+  }
 
   // ---------- 작은 도구 ----------
 
@@ -49,6 +88,58 @@
     return el;
   }
 
+  // 단추와 메뉴의 그림은 모두 이 파일 안의 선 그림이다. 바깥 그림 파일은 에이전트의 프로필 그림(avatars/ 폴더)뿐이다.
+  const SVG = "http://www.w3.org/2000/svg";
+  const ICONS = {
+    chat: ["M5 5h14a1 1 0 011 1v9a1 1 0 01-1 1h-7l-4.5 3.5V16H5a1 1 0 01-1-1V6a1 1 0 011-1z"],
+    bell: ["M6 16.5V11a6 6 0 0112 0v5.5l1.5 1.5h-15L6 16.5z", "M10 20.5a2 2 0 004 0"],
+    sliders: ["M4 7h9", "M17 7h3", "M4 17h3", "M11 17h9", "M15 5v4", "M9 15v4"],
+    gear: [
+      "M12 15a3 3 0 100-6 3 3 0 000 6z",
+      "M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83 0 2 2 0 010-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 010-2.83 2 2 0 012.83 0l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 0 2 2 0 010 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z",
+    ],
+    send: ["M21 3L10.5 13.5", "M21 3l-6.5 18-4-7.5-7.5-4L21 3z"],
+    plus: ["M12 5v14", "M5 12h14"],
+    back: ["M15 5l-7 7 7 7"],
+    x: ["M6 6l12 12", "M18 6L6 18"],
+    bolt: ["M13 3L5 14h6l-1 7 8-11h-6l1-7z"],
+    lock: ["M7.5 11V8a4.5 4.5 0 019 0v3", "M6 11h12a1 1 0 011 1v7a1 1 0 01-1 1H6a1 1 0 01-1-1v-7a1 1 0 011-1z"],
+    users: ["M16 20v-1.5a4 4 0 00-4-4H7a4 4 0 00-4 4V20", "M9.5 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7z", "M21 20v-1.5a4 4 0 00-3-3.85", "M15.5 4.15a3.5 3.5 0 010 6.7"],
+    invite: ["M15 20v-1.5a4 4 0 00-4-4H6a4 4 0 00-4 4V20", "M8.5 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7z", "M19 8v6", "M16 11h6"],
+    pin: ["M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6z", "M12 15v6"],
+    star: ["M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8L12 3.5z"],
+    pause: ["M9 5v14", "M15 5v14"],
+    stop: ["M7 7h10v10H7z"],
+    reply: ["M10 8l-5 4 5 4", "M5 12h9a5 5 0 015 5v1"],
+    check: ["M5 12.5l4.5 4.5L19 7.5"],
+    at: ["M12 16a4 4 0 100-8 4 4 0 000 8z", "M16 8v5a2.5 2.5 0 005 0v-1a9 9 0 10-3.5 7.1"],
+    mic: ["M12 3a3 3 0 00-3 3v6a3 3 0 006 0V6a3 3 0 00-3-3z", "M6 11v1a6 6 0 0012 0v-1", "M12 18v3"],
+    image: ["M5 5h14a1 1 0 011 1v12a1 1 0 01-1 1H5a1 1 0 01-1-1V6a1 1 0 011-1z", "M4 16.5l4.5-4.5 4 4 3-3 4.5 4.5", "M9 10a1.2 1.2 0 100-2.4A1.2 1.2 0 009 10z"],
+    clip: ["M20 11.5l-8.1 8.1a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8"],
+    file: ["M7 3h7l5 5v12a1 1 0 01-1 1H7a1 1 0 01-1-1V4a1 1 0 011-1z", "M14 3v5h5"],
+    folder: ["M4 6a1 1 0 011-1h4.5l2 2.5H19a1 1 0 011 1V18a1 1 0 01-1 1H5a1 1 0 01-1-1V6z"],
+    spark: ["M11 3l1.9 5.1L18 10l-5.1 1.9L11 17l-1.9-5.1L4 10l5.1-1.9L11 3z", "M18.5 14.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"],
+    speaker: ["M4 10v4h3.5l4.5 4V6L7.5 10H4z", "M15.5 9a4 4 0 010 6", "M18 6.5a7.5 7.5 0 010 11"],
+    download: ["M12 4v11", "M7.5 11l4.5 4.5 4.5-4.5", "M5 20h14"],
+    trash: ["M5 7h14", "M10 7V4.5h4V7", "M7 7l.8 12a1 1 0 001 1h6.4a1 1 0 001-1L17 7"],
+  };
+  function icon(name, cls = "") {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("class", `ic ${cls}`.trim());
+    svg.setAttribute("aria-hidden", "true");
+    for (const d of ICONS[name] || []) {
+      const p = document.createElementNS(SVG, "path");
+      p.setAttribute("d", d);
+      svg.append(p);
+    }
+    return svg;
+  }
+  // 빈 값(null, false)을 빼고 채운다. replaceChildren에 null을 주면 "null"이라는 글자가 들어간다.
+  const fill = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false));
+  const iconBtn = (name, label, onclick, cls = "") => h("button", { class: `icon ${cls}`.trim(), type: "button", title: label, "aria-label": label, onclick }, icon(name));
+  const hint = (text) => h("p", { class: "hint", text });
+
   let toastTimer = 0;
   function toast(text, bad = false) {
     const t = $("toast");
@@ -59,11 +150,31 @@
     toastTimer = setTimeout(() => (t.hidden = true), bad ? 6000 : 3000);
   }
 
+  // 허브가 답하지 않으면 15초에서 끊는다. 끊지 않으면 조회와 보내기가 함께 멈춘다.
+  const HUB_WAIT_MS = 15000;
+  // 응답을 받지 못했다. 허브가 요청을 받았는지는 알 수 없다(net 표시).
+  const lost = () => Object.assign(new Error("허브에 닿지 않는다. 인터넷 연결을 확인한다"), { net: true });
   async function api(path, { method = "GET", body } = {}) {
     const headers = { "x-office-device": S.token };
     if (body) headers["content-type"] = "application/json";
-    const res = await fetch(HUB + path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
-    const data = await res.json().catch(() => ({}));
+    // 직접 잰다(AbortSignal.timeout이 없는 브라우저에서도 끊기게). 본문을 다 받을 때까지가 제한 시간이다.
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), HUB_WAIT_MS);
+    let res;
+    let data = {};
+    try {
+      res = await fetch(HUB + path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store", signal: ctl.signal }).catch(() => {
+        throw lost();
+      });
+      try {
+        data = await res.json();
+      } catch {
+        // 성공이라고 했는데 본문을 다 받지 못했다. 빈 값으로 넘기지 않는다.
+        if (res.ok) throw lost();
+      }
+    } finally {
+      clearTimeout(timer);
+    }
     if (res.status === 401 && data.error === "unauthorized" && path.startsWith("/admin")) {
       disconnect(data.message || "연결이 끊겼다. 다시 연결한다");
       throw new Error("연결이 끊겼다");
@@ -78,45 +189,157 @@
   const post = (action, body = {}) => api(`/admin/${action}`, { method: "POST", body });
 
   // 버튼 동작의 공통 틀: 끝나면 알리고 바로 새로 읽는다.
+  // 같은 단추를 처리하는 중에 또 누른 것만 버린다(연달아 눌러 성공 뒤에 오류가 뜨는 일을 막는다).
+  // 다른 단추의 동작은 막지 않는다. 카드 두 장을 이어서 승인하거나, 앞 동작이 걸려 있을 때 전체 정지를 누를 수 있어야 한다.
+  let hit = null; // 방금 누르거나 바꾼 단추·칸
+  for (const type of ["click", "change", "keydown"]) {
+    document.addEventListener(type, (e) => (hit = (e.target && e.target.closest && e.target.closest("button, select, input, textarea")) || e.target), true);
+  }
+  const acting = new Set();
   async function act(fn, okText) {
+    const key = hit || document;
+    if (acting.has(key)) {
+      toast("방금 누른 것을 처리하는 중이다. 끝나면 화면에 반영된다");
+      return null;
+    }
+    acting.add(key);
     idle = 0;
     try {
-      const r = await fn();
-      if (okText) toast(typeof okText === "function" ? okText(r) : okText);
-      S.ui++;
-      await refresh(true);
-      render(true);
-      return r ?? true;
-    } catch (e) {
-      toast(e.message, true);
-      return null;
+      let r;
+      let ok = true;
+      try {
+        r = await fn();
+      } catch (e) {
+        ok = false;
+        toast(e.message, true);
+      }
+      if (ok && okText) toast(typeof okText === "function" ? okText(r) : okText);
+      // 성공했으면 결과를, 거절됐으면 낡은 화면을 새로 읽어 맞춘다. 다시 그리기가 실패해도 동작의 결과는 바꾸지 않는다.
+      await refresh(true).catch(() => {});
+      calm(() => render(true));
+      return ok ? r ?? true : null;
+    } finally {
+      acting.delete(key);
     }
   }
 
-  const isFull = () => S.data && S.data.me && S.data.me.role === "full";
+  const isFull = () => !!(S.data && S.data.me && S.data.me.role === "full");
   const agentOf = (id) => (S.data ? S.data.agents.find((a) => a.id === id) : null);
-  const nameOf = (id) => (id === "owner" ? "나" : agentOf(id)?.name || id);
-  const roomOf = (id) => (S.data ? S.data.rooms.find((r) => r.id === id) : null);
+  const nameOf = (id) => (id === "owner" ? "나" : id === "system" ? "알림" : agentOf(id)?.name || id);
+  const roomOf = (id) => (S.data && id ? S.data.rooms.find((r) => r.id === id) : null);
   const membersOn = (roomId) => (roomOf(roomId)?.members || []).filter((m) => m.enabled && agentOf(m.agent)?.enabled).map((m) => m.agent);
+  // 손님: 업무 방에 들어온 개인 비서, 개인 방에 들어온 회사·수행 에이전트.
+  const isGuestOf = (room, a) => (room.kind === "company") === ((a.team || "personal") === "personal");
+  const visibleRooms = () => (S.data ? S.data.rooms.filter((r) => !r.hidden) : []);
   const draft = (key, fallback = "") => (S.drafts.has(key) ? S.drafts.get(key) : fallback);
   const bind = (key) => ({ key, oninput: (e) => S.drafts.set(key, e.target.type === "checkbox" ? e.target.checked : e.target.value) });
+  const ms = (iso) => (iso ? Date.parse(iso) : 0);
+  const nowMs = () => Date.now() + S.skew;
+  const one = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  // 확인 창에 에이전트의 글을 옮겨 적을 때 쓴다. 한 줄로 접고, 글 안의 낫표를 바꿔 인용이 중간에 닫히지 않게 한 뒤 낫표로 감싼다.
+  // 보이지 않는 제어 문자와 글자 방향을 뒤집는 문자는 지우고, 낫표와 닮은 괄호도 함께 바꾼다.
+  function cite(s, max) {
+    const flat = one(
+      String(s || "")
+        .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+        .replace(/[「」『』｢｣﹁﹂﹃﹄]/g, "'"),
+    );
+    return flat.length > max ? `「${flat.slice(0, max)}…」\n(뒤는 줄였다. 전문은 카드에서 확인한다)` : `「${flat}」`;
+  }
 
+  const clock = (at) => new Date(at).toLocaleTimeString("ko-KR", { hour: "numeric", minute: "2-digit" });
+  const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
   function when(iso) {
     if (!iso) return "";
     const d = new Date(iso);
-    const time = d.toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
-    return d.toDateString() === new Date().toDateString() ? time : `${d.getMonth() + 1}/${d.getDate()} ${time}`;
+    return sameDay(d, new Date()) ? clock(d) : `${d.getMonth() + 1}/${d.getDate()} ${clock(d)}`;
   }
+  function listTime(at) {
+    if (!at) return "";
+    const d = new Date(at);
+    const today = new Date();
+    if (sameDay(d, today)) return clock(d);
+    const y = new Date(today);
+    y.setDate(y.getDate() - 1);
+    return sameDay(d, y) ? "어제" : `${d.getMonth() + 1}월 ${d.getDate()}일`;
+  }
+  const dayLabel = (at) => new Date(at).toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric", weekday: "long" });
   function span(sec) {
     if (sec === null || sec === undefined) return "-";
     if (sec < 90) return `${Math.round(sec)}초`;
     if (sec < 5400) return `${Math.round(sec / 60)}분`;
     return `${(sec / 3600).toFixed(1)}시간`;
   }
-  const STATUS = { proposed: ["제안", "warn"], queued: ["대기", ""], claimed: ["진행 중", "brand"], done: ["완료", "ok"], canceled: ["취소", ""], failed: ["실패", "bad"] };
-  const SOURCE = { handoff: "이어받기", direct: "앱에서 직접 받은 일", integrator: "통합 에이전트 배정" };
+  function elapsed(msv) {
+    const m = Math.floor(Math.max(0, msv) / 60000);
+    return m < 1 ? "방금" : m < 60 ? `${m}분` : `${Math.floor(m / 60)}시간 ${m % 60}분`;
+  }
+
   const GRADE = { redacted: "가명본", summary: "요약만" };
+  const GRADE_NAME = { free: "자유", redacted: "가명본", summary: "요약만" };
   const STATE_DOT = { 정상: "ok", 지연: "warn", 끊김: "bad" };
+  const TEAM = { personal: "개인 비서", company: "회사 비서", work: "업무 수행" };
+  const TONE = { ok: "ok", run: "sun", bad: "bad" };
+  const stateLine = (a) => (a ? `${TEAM[a.team] || a.team} · ${a.enabled ? a.state : "전체 끔"}` : "");
+
+  // 이름의 첫 글자로 만든 얼굴 그림.
+  function initials(name) {
+    const s = String(name || "?").trim();
+    if (!/^[\x20-\x7e]+$/.test(s)) return s[0];
+    const w = s.split(/\s+/);
+    return (w.length > 1 ? w[0][0] + w[1][0] : s.slice(0, 2)).replace(/^./, (c) => c.toUpperCase());
+  }
+  const colorOf = (id) => {
+    const i = S.data ? S.data.agents.findIndex((a) => a.id === id) : -1;
+    return i < 0 ? 7 : i % 8;
+  };
+  // 프로필 그림이 있는 에이전트. 파일은 avatars/<에이전트 번호>.png(160px 정사각형)다.
+  // 여기에 없는 에이전트와 그림을 불러오지 못한 경우에는 이름 머리글자를 보인다.
+  // 머리글자와 바탕색은 그림이 실제로 뜬 뒤에만 감춘다(느리거나 멈춘 동안에는 머리글자가 보인다).
+  const FACES = new Set(["pickle", "muse", "vooy", "dots", "duet", "claude-code", "codex", "agy"]);
+  function avatar(id, cls = "") {
+    const el = h("span", { class: `av av-${colorOf(id)} ${cls}`.trim(), text: initials(nameOf(id)), "aria-hidden": "true" });
+    if (!FACES.has(id)) return el;
+    const img = h("img", { src: `avatars/${id}.png`, alt: "", decoding: "async" });
+    img.draggable = false;
+    img.addEventListener("load", () => el.classList.add("ok"));
+    img.addEventListener("error", () => {
+      img.remove();
+      el.classList.remove("pic", "ok");
+    });
+    el.classList.add("pic");
+    el.append(img);
+    return el;
+  }
+  const avatarDot = (id) => h("span", { class: "avwrap" }, avatar(id, "sm"), h("span", { class: `dot ${STATE_DOT[agentOf(id)?.state] || ""}` }));
+  function roomAvatar(room, cls = "") {
+    const on = room.members.filter((m) => m.enabled).map((m) => m.agent).slice(0, 4);
+    if (on.length <= 1) return h("span", { class: `avs one ${cls}`.trim() }, on.length ? avatar(on[0]) : h("span", { class: "av av-7", text: "·" }));
+    return h("span", { class: `avs ${cls}`.trim() }, on.map((id) => avatar(id, "xs")));
+  }
+
+  // 글에서 부른 이름 찾기. 허브와 같은 규칙이다(허브가 준 이름표를 쓴다). 미리 보기용이고, 실제 판단은 허브가 한다.
+  const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  function mentionsIn(text, agents) {
+    const s = String(text ?? "").toLowerCase();
+    const hits = [];
+    for (const a of agents) {
+      const m = a.mention || { bare: [String(a.name || "").toLowerCase(), a.id], at: [] };
+      let at = -1;
+      for (const name of m.bare) {
+        if (!name) continue;
+        const ascii = /^[\x20-\x7e]+$/.test(name);
+        const r = new RegExp(ascii ? `(?:^|[^a-z0-9])@?${escapeRe(name)}(?![a-z0-9])` : `@?${escapeRe(name)}`).exec(s);
+        if (r && (at < 0 || r.index < at)) at = r.index;
+      }
+      for (const name of m.at) {
+        const r = new RegExp(`@${escapeRe(name)}(?![a-z0-9])`).exec(s);
+        if (r && (at < 0 || r.index < at)) at = r.index;
+      }
+      if (at >= 0) hits.push([at, a.id]);
+    }
+    return hits.sort((x, y) => x[0] - y[0]).map((x) => x[1]);
+  }
 
   // 에이전트가 쓴 본문. 표 모양(| 로 시작하는 줄)은 표로, 나머지는 줄바꿈을 살린 글로 보여 준다.
   function bodyView(text) {
@@ -146,16 +369,43 @@
     return out;
   }
 
+  // 다시 그려도 쓰던 칸의 커서가 유지되게 한다.
+  // 같은 이름의 칸이 숨은 화면에도 남아 있을 수 있어, 다시 그린 영역(root) 안에서만 찾는다.
+  function keepFocus(root, fn) {
+    const active = document.activeElement;
+    const key = active && active.dataset && root.contains(active) ? active.dataset.key : null;
+    const caret = key && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+    fn();
+    if (!key) return;
+    const el = root.querySelector(`[data-key="${CSS.escape(key)}"]`);
+    if (!el || el === document.activeElement) return;
+    el.focus({ preventScroll: true });
+    if (caret && caret[0] !== null && "setSelectionRange" in el) {
+      try {
+        el.setSelectionRange(caret[0], caret[1]);
+      } catch {
+        // 숫자 칸처럼 커서 위치를 못 정하는 칸은 그냥 둔다.
+      }
+    }
+  }
+
   // ---------- 연결 ----------
 
-  function saveForWorker() {
+  // done: 다 적은 뒤(또는 적지 못했을 때) 한 번 부른다.
+  function saveForWorker(done) {
     // 서비스 워커(알림 담당)가 읽을 수 있게 IndexedDB에도 둔다.
     try {
       const open = indexedDB.open("office", 1);
       open.onupgradeneeded = () => open.result.createObjectStore("kv");
-      open.onsuccess = () => open.result.transaction("kv", "readwrite").objectStore("kv").put(S.token ? { hub: HUB, device: S.token } : null, "cfg");
+      open.onsuccess = () => {
+        const tx = open.result.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(S.token ? { hub: HUB, device: S.token } : null, "cfg");
+        if (done) tx.oncomplete = tx.onerror = tx.onabort = done;
+      };
+      if (done) open.onerror = done;
     } catch {
       // 알림만 못 쓸 뿐이다.
+      if (done) done();
     }
   }
   function connect(token) {
@@ -163,17 +413,32 @@
     localStorage.setItem("office.device", token);
     saveForWorker();
     S.error = "";
-    S.ui++;
-    refresh(true).then(syncPush);
+    refresh(true).then(() => (render(true), syncPush()));
   }
   function disconnect(message) {
     S.token = "";
     S.data = null;
     S.rev = "";
+    S.files = [];
+    S.storage = null;
+    closeSheet(); // 열린 창은 뒤로 가기 기록과 함께 걷는다
     localStorage.removeItem("office.device");
-    saveForWorker();
     S.error = message || "";
     render(true);
+    // 화면을 새로 연다. 이 탭에 남아 있던 대화, 붙여 둔 파일, 읽어 둔 그림이 함께 비워진다. 알릴 말은 새로 연 화면이 보여 준다.
+    try {
+      if (message) sessionStorage.setItem("office.bye", message);
+    } catch {
+      // 말은 못 남겨도 화면은 새로 연다.
+    }
+    let gone = false;
+    const reload = () => {
+      if (gone) return;
+      gone = true;
+      location.reload();
+    };
+    saveForWorker(reload); // 알림 담당에게 연결이 끊겼음을 적은 뒤에 연다
+    setTimeout(reload, 800);
   }
 
   // 조회는 한 번에 하나만 돈다. 도는 중에 "지금 새로 읽기"가 오면 끝난 뒤 한 번 더 읽는다.
@@ -206,7 +471,15 @@
       idle = r.rev === S.rev ? idle + 1 : 0;
       S.data = r;
       S.rev = r.rev;
-      if (r.tasks) [S.tasks, S.asks, S.notes] = [r.tasks, r.asks, r.notes];
+      S.skew = Date.parse(r.now) - Date.now() || 0;
+      if (r.tasks) {
+        [S.tasks, S.asks, S.notes] = [r.tasks, r.asks, r.notes];
+        if (r.files) S.files = r.files;
+        if (r.storage) S.storage = r.storage;
+        S.stamp++;
+        seedRead();
+        if (unsure.size) settleUnsure();
+      }
       if (r.devices) S.devices = r.devices;
       S.online = true;
       S.error = "";
@@ -218,73 +491,312 @@
     render();
   }
 
-  // ---------- 카드 ----------
+  // ---------- 채팅: 대화 줄 만들기 ----------
 
-  function askBox(a) {
+  // 한 방의 업무, 진행 글, 질문을 시간순 대화로 편다.
+  const ORD = { mine: 0, files: 0, peer: 0, proposal: 0, prog: 1, say: 1, ask: 2, answer: 3, result: 4, sys: 5 };
+  function timeline(roomId) {
+    const items = [];
+    const groups = new Map();
+    for (const t of S.tasks.filter((x) => x.room === roomId).sort((a, b) => a.id - b.id)) {
+      if (t.status === "proposed") {
+        items.push({ type: "proposal", key: `prop:${t.id}`, at: t.created_at, tid: t.id, author: t.created_by, side: "them", t });
+        continue;
+      }
+      // 내가 배정하지 않고 버린 인계 제안은 말풍선으로 보이지 않는다.
+      const dropped = t.source === "handoff" && !t.body;
+      if (t.source === "direct" || dropped) {
+        // 요청 말풍선이 없다.
+      } else if (t.source !== "peer" && (t.source === "owner" || t.source === "handoff" || t.created_by === "owner")) {
+        const gid = t.group_id || t.id;
+        let g = groups.get(gid);
+        if (!g) {
+          g = { type: "mine", key: `mine:${gid}`, at: t.created_at, tid: gid, author: "owner", side: "me", tasks: [] };
+          groups.set(gid, g);
+          items.push(g);
+        }
+        g.tasks.push(t);
+      } else {
+        items.push({ type: "peer", key: `peer:${t.id}`, at: t.created_at, tid: t.id, author: t.created_by, side: "them", t });
+      }
+      if (t.status === "done" && t.result) items.push({ type: "result", key: `res:${t.id}`, at: t.done_at || t.created_at, tid: t.id, author: t.assignee, side: "them", t });
+      else if (t.status === "canceled" || t.status === "failed") items.push({ type: "sys", key: `end:${t.id}`, at: t.done_at || t.created_at, tid: t.id, text: dropped ? `인계 제안을 버렸다 · ${nameOf(t.assignee)}` : `#${t.id} ${t.status === "failed" ? "실패" : "취소"} · ${nameOf(t.assignee)}` });
+    }
+    for (const n of S.notes) {
+      if (n.room !== roomId) continue;
+      if (n.kind === "system") items.push({ type: "sys", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, text: n.body });
+      // 글 없이 파일만 올린 것. 내 쪽 말풍선 자리에 파일을 보인다.
+      else if (n.kind === "file") items.push({ type: "files", key: `n:${n.id}`, at: n.at, author: "owner", side: "me", n });
+      else items.push({ type: n.kind === "say" ? "say" : "prog", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: "them", n });
+    }
+    for (const a of S.asks) {
+      if (a.room !== roomId) continue;
+      items.push({ type: "ask", key: `ask:${a.id}`, at: a.created_at, tid: a.task_id ?? undefined, author: a.agent, side: "them", a });
+      if (["approved", "rejected", "answered"].includes(a.status) && a.answered_at) items.push({ type: "answer", key: `ans:${a.id}`, at: a.answered_at, tid: a.task_id ?? undefined, author: "owner", side: "me", a });
+    }
+    for (const it of items) it.ms = ms(it.at);
+    return items.sort((x, y) => x.ms - y.ms || (x.tid ?? 1e15) - (y.tid ?? 1e15) || ORD[x.type] - ORD[y.type]);
+  }
+  const TL = { stamp: -1, map: new Map() };
+  function tlOf(roomId) {
+    if (TL.stamp !== S.stamp) {
+      TL.stamp = S.stamp;
+      TL.map.clear();
+    }
+    let v = TL.map.get(roomId);
+    if (!v) TL.map.set(roomId, (v = timeline(roomId)));
+    return v;
+  }
+
+  const answerText = (a) => (a.status === "approved" ? `승인${a.answer ? ` · ${a.answer}` : ""}` : a.status === "rejected" ? `거절${a.answer ? ` · ${a.answer}` : ""}` : a.answer || "답함");
+  function preview(it) {
+    switch (it.type) {
+      case "mine":
+        return `나: ${one(it.tasks[0].body || it.tasks[0].title)}`;
+      case "peer":
+        return `${nameOf(it.t.created_by)} → ${nameOf(it.t.assignee)}: ${one(it.t.body || it.t.title)}`;
+      case "result":
+        return `${nameOf(it.t.assignee)}: ${one(it.t.result.summary)}`;
+      case "prog":
+        return `${nameOf(it.n.author)}: (진행) ${one(it.n.body)}`;
+      case "say":
+        return `${nameOf(it.n.author)}: ${one(it.n.body)}`;
+      case "files":
+        return `나: ${one(it.n.body)}`;
+      case "ask":
+        return `${nameOf(it.a.agent)}: [${it.a.kind === "approval" ? "승인 요청" : "질문"}] ${one(it.a.question)}`;
+      case "answer":
+        return `나: ${one(answerText(it.a))}`;
+      case "proposal":
+        return `${nameOf(it.t.created_by)}: 다음 담당으로 ${nameOf(it.t.assignee)} 제안`;
+      default:
+        return one(it.text);
+    }
+  }
+
+  // 안 읽은 수: 마지막으로 읽은 뒤에 에이전트가 올린 것.
+  const UNREAD = new Set(["peer", "result", "prog", "say", "ask", "proposal"]);
+  const unread = (roomId) => tlOf(roomId).filter((it) => UNREAD.has(it.type) && it.ms > (S.read[roomId] || 0)).length;
+  const saveRead = () => localStorage.setItem("office.read", JSON.stringify(S.read));
+  function seedRead() {
+    // 처음 보는 방은 지금까지의 대화를 읽은 것으로 친다.
+    let changed = false;
+    for (const r of S.data.rooms) {
+      if (S.read[r.id] !== undefined) continue;
+      const items = tlOf(r.id);
+      S.read[r.id] = items.length ? items[items.length - 1].ms : nowMs();
+      changed = true;
+    }
+    if (changed) saveRead();
+  }
+  function markRead(roomId) {
+    const items = tlOf(roomId);
+    if (document.hidden || !items.length) return;
+    const last = items[items.length - 1].ms;
+    if ((S.read[roomId] || 0) >= last) return;
+    S.read[roomId] = last;
+    saveRead();
+  }
+
+  function stateOf(t) {
+    if (t.status === "done") return ["완료", "ok"];
+    if (t.status === "canceled") return ["취소", "off"];
+    if (t.status === "failed") return ["실패", "bad"];
+    if (t.status === "claimed") return t.stalled ? ["소식 없음", "bad"] : ["진행 중", "run"];
+    if (t.late) return ["아직 안 가져감", "bad"];
+    return t.first_seen_at ? ["읽음", ""] : ["안 읽음", ""];
+  }
+
+  // ---------- 파일 ----------
+
+  // 방에 올린 파일은 그 방의 참가 비서가 모두 볼 수 있다(나중에 초대된 비서도 본다). 올린 지 30일이 지나면 허브가 지운다.
+  // 미리 보기와 내려받기는 허브가 내준 5분짜리 주소로 한다. 그 주소로 갈 때는 기기 열쇠를 보내지 않는다.
+  const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10485760 ? 0 : 1)}MB` : n >= 1024 ? `${Math.round(n / 1024)}KB` : `${n}B`);
+  const GONE = { expired: "기간이 지나 지워진 파일", deleted: "지운 파일", abandoned: "올리다 만 파일" };
+  const fileGone = (f) => f.status !== "ready";
+  const daysLeft = (f) => Math.max(0, Math.ceil((ms(f.expires_at) - nowMs()) / 86400000));
+  const leftText = (f) => (daysLeft(f) > 1 ? `${daysLeft(f)}일 뒤 지워짐` : "곧 지워짐");
+  // 여러 명에게 보낸 메시지의 파일은 묶음의 첫 업무에 붙어 있다. 그 업무가 목록에서 내려가도 묶음 번호로 찾는다.
+  const filesOfTasks = (tasks) => S.files.filter((f) => f.task_id !== null && tasks.some((t) => t.id === f.task_id || t.group_id === f.task_id));
+  const filesOfNote = (id) => S.files.filter((f) => f.note_id === id);
+  const fileSig = (list) => list.map((f) => [f.id, f.status]);
+  const liveFiles = (roomId) => S.files.filter((f) => f.room === roomId && !fileGone(f));
+
+  // 허브가 내준 주소는 허브와 같은 곳일 때만 쓴다. 다른 곳을 가리키면 열지도, 올리지도 않는다.
+  function hubUrl(u) {
+    const url = new URL(u, HUB);
+    if (url.origin !== new URL(HUB).origin) throw new Error("허브가 내준 주소가 허브의 것이 아니어서 열지 않았다");
+    return url.href;
+  }
+
+  // 그림 미리 보기. 허브에서 주소를 받아 그림을 읽어 온 뒤, 이 화면이 열려 있는 동안 쥐고 있는다. 한 번에 3장씩만 읽는다.
+  const THUMB_AUTO = 5 * 1048576; // 이보다 큰 그림은 눌렀을 때만 읽는다
+  const thumbs = new Map(); // 파일 번호 → { url, p }
+  const thumbWait = [];
+  let thumbBusy = 0;
+  function thumbNext() {
+    while (thumbBusy < 3 && thumbWait.length) {
+      thumbBusy++;
+      thumbWait
+        .shift()()
+        .finally(() => {
+          thumbBusy--;
+          thumbNext();
+        });
+    }
+  }
+  function blobOf(f) {
+    let t = thumbs.get(f.id);
+    if (t) return t.url ? Promise.resolve(t.url) : t.p;
+    t = { url: "", p: null };
+    t.p = new Promise((resolve) => {
+      thumbWait.push(async () => {
+        try {
+          const r = await post("file-url", { id: f.id, inline: true });
+          const url = hubUrl(r.url);
+          let res;
+          try {
+            res = await fetch(url, { cache: "no-store" });
+          } catch {
+            // 저장소가 이 화면에서 바로 읽는 것을 막으면 그림 칸이 주소로 직접 읽는다. 주소는 5분만 통하므로 쥐고 있지 않는다.
+            thumbs.delete(f.id);
+            return resolve(url);
+          }
+          if (!res.ok) throw new Error(`저장소 응답 ${res.status}`);
+          t.url = URL.createObjectURL(await res.blob());
+          resolve(t.url);
+        } catch {
+          thumbs.delete(f.id); // 다음에 다시 그릴 때 한 번 더 읽는다
+          resolve("");
+        }
+      });
+      thumbNext();
+    });
+    thumbs.set(f.id, t);
+    // 너무 많이 쥐지 않는다. 오래된 것부터 놓는다(화면에 이미 뜬 그림은 그대로 보인다).
+    if (thumbs.size > 80) {
+      const [oldId, old] = thumbs.entries().next().value;
+      if (old.url) URL.revokeObjectURL(old.url);
+      thumbs.delete(oldId);
+    }
+    return t.p;
+  }
+  // 그림 칸. 그림이 뜨기 전과 읽지 못했을 때에는 그림 모양의 표시가 보인다.
+  function thumbOf(f, cls = "", auto = f.size <= THUMB_AUTO) {
+    const img = h("img", { alt: "", decoding: "async" });
+    img.draggable = false;
+    const el = h("span", { class: `thumb ${cls}`.trim() }, icon("image"), img);
+    img.addEventListener("load", () => el.classList.add("ok"));
+    const have = thumbs.get(f.id);
+    if (have && have.url) img.src = have.url;
+    else if (auto) blobOf(f).then((url) => url && (img.src = url));
+    return el;
+  }
+
+  // 내려받기. 이 화면에서 읽어 파일로 내준다. 저장소가 바로 읽는 것을 막으면 브라우저의 내려받기에 맡긴다.
+  async function saveFile(f) {
+    try {
+      toast(`${f.name} 내려받는 중…`);
+      const r = await post("file-url", { id: f.id });
+      const url = hubUrl(r.url);
+      let res;
+      try {
+        res = await fetch(url, { cache: "no-store" });
+      } catch {
+        // 저장소가 이 화면에서 바로 읽는 것을 막았다. 브라우저의 내려받기에 맡긴다(주소가 허브의 것임은 위에서 확인했다).
+        toast(`${f.name}: 브라우저의 내려받기로 넘긴다`);
+        return location.assign(url);
+      }
+      if (!res.ok) throw new Error(`내려받지 못했다 (저장소 응답 ${res.status})`);
+      // 종류를 일반 파일로 바꿔 내준다. 브라우저가 문서로 열지 않고 파일로 저장한다.
+      const local = URL.createObjectURL(new Blob([await res.blob()], { type: "application/octet-stream" }));
+      h("a", { href: local, download: f.name }).click();
+      setTimeout(() => URL.revokeObjectURL(local), 10000);
+      toast(`${f.name} 내려받았다`);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+  const removeFile = (f) => confirm(`${cite(f.name, 80)}\n\n이 파일을 지울까? 비서들도 더는 열 수 없고, 되돌릴 수 없다.`) && act(() => post("file-delete", { id: f.id }), "파일을 지웠다");
+
+  // 대화에 보이는 파일 한 칸. 그림은 미리 보기(누르면 크게), 그 밖의 파일은 이름과 크기(누르면 내려받기), 지워진 파일은 이름만.
+  function fileTile(f) {
+    if (fileGone(f)) return h("div", { class: "ftile gone" }, h("span", { class: "fic" }, icon(f.image ? "image" : "file")), h("span", { class: "fbody" }, h("span", { class: "fname", text: f.name }), h("span", { class: "fmeta", text: GONE[f.gone] || "지워진 파일" })));
+    if (f.image) return h("button", { class: "ftile pic", type: "button", title: `${f.name} · 눌러서 크게 보기`, "aria-label": `그림 ${f.name} 크게 보기`, onclick: () => openSheet({ type: "file", room: f.room, id: f.id }) }, thumbOf(f), h("span", { class: "cap", text: f.name }));
+    return h(
+      "button",
+      { class: "ftile", type: "button", title: `${f.name} · 눌러서 내려받기`, "aria-label": `파일 ${f.name} 내려받기`, onclick: () => saveFile(f) },
+      h("span", { class: "fic" }, icon("file")),
+      h("span", { class: "fbody" }, h("span", { class: "fname", text: f.name }), h("span", { class: "fmeta", text: `${sizeText(f.size)} · ${leftText(f)}${f.sealed ? " · 받은 비서만" : ""}` })),
+      icon("download", "sm"),
+    );
+  }
+  const filesEl = (list) => (list.length ? h("div", { class: `files ${list.filter((f) => f.image && !fileGone(f)).length > 1 ? "multi" : ""}`.trim() }, list.map(fileTile)) : null);
+
+  // ---------- 카드: 질문·승인, 인계 제안, 대타 ----------
+
+  function askCard(a) {
     const key = `ask:${a.id}`;
     const answer = (body, ok) => act(() => post("answer", { ask_id: a.id, ...body }), ok);
-    const head = h("div", { class: "meta" }, h("span", { class: `tag ${a.kind === "approval" ? "bad" : "warn"}`, text: a.kind === "approval" ? "승인 요청" : "질문" }), h("span", { class: "who", text: nameOf(a.agent) }), h("span", { text: when(a.created_at) }));
+    const head = h("div", { class: "label" }, h("span", { class: `tag ${a.kind === "approval" ? "bad" : "warn"}`, text: a.kind === "approval" ? "승인 요청" : "질문" }), a.task_id ? h("span", { text: `#${a.task_id}` }) : null);
     const text = h("p", { class: "pre", text: a.question });
     if (a.status !== "open") {
       const label = { approved: "승인함", rejected: "거절함", answered: "답함", canceled: "닫음" }[a.status] || a.status;
-      return h("div", { class: "box" }, head, text, h("div", { class: "meta" }, h("span", { class: "tag", text: label }), a.answer ? h("span", { text: `내 답: ${a.answer}` }) : null, h("span", { text: a.status === "canceled" ? "" : a.delivered ? "전달됨" : "다음 확인 때 전달" })));
+      return [head, text, h("div", { class: "meta" }, h("span", { class: "tag", text: label }), h("span", { text: a.status === "canceled" ? "" : a.delivered ? "전달됨" : "다음 확인 때 전달" }))];
     }
     const input = h("input", { placeholder: a.kind === "approval" ? "한마디 (선택)" : "답을 적는다", value: draft(key), autocomplete: "off", ...bind(key) });
     const said = () => String(draft(key)).trim();
     const done = () => S.drafts.delete(key);
+    // 확인 창에서는 에이전트의 글을 낫표로 감싸고, 앱이 묻는 말을 맨 끝에 둔다(에이전트의 글이 앱의 질문처럼 보이지 않게).
+    // 글 안의 줄바꿈은 접고 낫표는 다른 글자로 바꾼다. 그대로 두면 글이 낫표 밖으로 나와 앱의 안내처럼 보인다.
+    const quoted = `${nameOf(a.agent)}의 글:\n${cite(a.question, 300)}`;
+    const tooLong = () => (said().length > 1000 ? (toast(`답이 1,000자를 넘는다(지금 ${said().length}자). 줄여서 보낸다`, true), true) : false);
     const buttons =
       a.kind === "approval"
         ? [
-            h("button", { class: "primary", text: "승인", onclick: () => confirm(`${nameOf(a.agent)}의 요청을 승인할까?\n\n${String(a.question).slice(0, 300)}`) && answer({ decision: "approve", answer: said() }, "승인했다. 그 비서가 다음에 확인할 때 전달된다").then((r) => r && done()) }),
-            h("button", { class: "danger", text: "거절", onclick: () => answer({ decision: "reject", answer: said() }, "거절했다").then((r) => r && done()) }),
+            h("button", { class: "primary", text: "승인", onclick: () => !tooLong() && confirm(`${quoted}\n\n위 요청을 승인할까?`) && answer({ decision: "approve", answer: said() }, "승인했다. 그 비서가 다음에 확인할 때 전달된다").then((r) => r && done()) }),
+            h("button", { class: "danger", text: "거절", onclick: () => !tooLong() && confirm(`${quoted}\n\n위 요청을 거절할까?`) && answer({ decision: "reject", answer: said() }, "거절했다").then((r) => r && done()) }),
           ]
         : [
-            (a.options || []).map((o) => h("button", { text: o, onclick: () => answer({ answer: o }, "답을 보냈다") })),
-            h("button", { class: "primary", text: "답 보내기", onclick: () => (said() ? answer({ answer: said() }, "답을 보냈다").then((r) => r && done()) : toast("답을 적는다", true)) }),
+            (a.options || []).map((o) => h("button", { text: o, onclick: () => confirm(`${cite(o, 200)}\n\n이 선택지로 답할까?`) && answer({ answer: o }, "답을 보냈다").then((r) => r && done()) })),
+            h("button", { class: "primary", text: "답 보내기", onclick: () => (said() ? !tooLong() && answer({ answer: said() }, "답을 보냈다").then((r) => r && done()) : toast("답을 적는다", true)) }),
           ];
-    return h("div", { class: "box ask" }, head, text, a.kind === "question" && a.topic ? h("p", { class: "hint", text: `주제: ${a.topic}. 답하면 같은 주제는 다시 묻지 않는다.` }) : null, input, h("div", { class: "row" }, buttons, h("button", { class: "small", text: "닫기", onclick: () => act(() => post("ask-cancel", { ask_id: a.id }), "카드를 닫았다") })));
-  }
-
-  function resultBox(t) {
-    const r = t.result;
-    if (!r) return null;
-    return h(
-      "div",
-      { class: "quote" },
-      h("div", { class: "label", text: `${nameOf(t.assignee)}가 올린 결과 카드${GRADE[r.grade] ? ` · ${GRADE[r.grade]}` : ""}` }),
-      h("p", { class: "title", text: r.summary }),
-      r.facts && r.facts.length ? h("ul", { class: "facts" }, r.facts.map((f) => h("li", { text: f }))) : null,
-      r.body ? bodyView(r.body) : null,
-      r.location ? h("p", { class: "hint", text: `위치: ${r.location}` }) : null,
-      r.remember ? h("p", { class: "hint", text: `기억할 것: ${r.remember}` }) : null,
-    );
+    return [head, text, a.kind === "question" && a.topic ? hint(`주제: ${a.topic}. 답하면 같은 주제는 다시 묻지 않는다.`) : null, input, h("div", { class: "row" }, buttons, h("button", { class: "small", text: "닫기", onclick: () => confirm(`${quoted}\n\n이 카드를 답 없이 닫을까?`) && act(() => post("ask-cancel", { ask_id: a.id }), "카드를 닫았다") }))];
   }
 
   function reassignRow(t) {
     const key = `re:${t.id}`;
     const others = membersOn(t.room).filter((id) => id !== t.assignee);
-    if (!others.length) return h("p", { class: "hint", text: "이 방에 넘길 수 있는 다른 에이전트가 없다." });
+    if (!others.length) return hint("이 방에 넘길 수 있는 다른 에이전트가 없다.");
     const sel = h("select", { class: "grow", ...bind(key), onchange: (e) => S.drafts.set(key, e.target.value) }, others.map((id) => h("option", { value: id, text: nameOf(id), selected: draft(key, others[0]) === id })));
     const go = () => {
       const to = draft(key, others[0]);
+      const warn = `이미 가져간 업무다(지금 담당: ${nameOf(t.assignee)}). 잠금을 풀고 ${nameOf(to)}에게 넘기면 같은 일이 두 번 실행될 수 있다. 넘길까?`;
       const locked = t.status === "claimed";
-      if (locked && !confirm(`${nameOf(t.assignee)}가 이미 가져간 업무다. 잠금을 풀고 ${nameOf(to)}에게 넘기면 같은 일이 두 번 실행될 수 있다. 넘길까?`)) return;
-      act(() => post("reassign", { task_id: t.id, agent: to, unlock: locked }), `${nameOf(to)}에게 넘겼다`);
+      if (locked && !confirm(warn)) return;
+      const call = (unlock) => post("reassign", { task_id: t.id, agent: to, unlock });
+      act(async () => {
+        try {
+          return await call(locked);
+        } catch (e) {
+          // 화면에는 대기 중이었는데 그사이 가져갔다. 한 번 더 묻고 잠금을 푼다.
+          if (e.code !== "locked" || !confirm(warn)) throw e;
+          return call(true);
+        }
+      }, `${nameOf(to)}에게 넘겼다`);
     };
-    return h("div", { class: "row tight" }, sel, h("button", { text: "대타에게 넘기기", onclick: go }));
+    return h("div", { class: "row tight" }, sel, h("button", { class: "small", text: "대타에게 넘기기", onclick: go }));
   }
 
-  function proposalBox(t) {
+  function proposalCard(t) {
     const key = `assign:${t.id}`;
     const toKey = `assignTo:${t.id}`;
     const parent = S.tasks.find((x) => x.id === t.parent_id);
     const candidates = membersOn(t.room);
     const to = draft(toKey, t.assignee);
-    return h(
-      "div",
-      { class: "box ask" },
-      h("div", { class: "meta" }, h("span", { class: "tag warn", text: "인계 제안" }), h("span", { text: `${nameOf(t.created_by)}가 다음 담당으로 ${nameOf(t.assignee)}를 제안했다` })),
-      parent && parent.result ? h("div", { class: "quote" }, h("div", { class: "label", text: `참고 자료: 업무 ${parent.id}의 결과 (${nameOf(parent.assignee)}가 쓴 글)` }), h("p", { class: "pre", text: parent.result.summary })) : null,
+    return [
+      h("div", { class: "label" }, h("span", { class: "tag warn", text: "인계 제안" }), h("span", { text: `다음 담당으로 ${nameOf(t.assignee)} 제안` })),
+      parent && parent.result ? h("div", { class: "quote" }, h("div", { class: "label", text: `참고 자료: #${parent.id}의 결과 (${nameOf(parent.assignee)}가 쓴 글)` }), h("p", { class: "pre", text: parent.result.summary })) : null,
       h("label", { text: "이어받을 담당" }),
       h("select", { ...bind(toKey), onchange: (e) => S.drafts.set(toKey, e.target.value) }, [...new Set([t.assignee, ...candidates])].map((id) => h("option", { value: id, text: nameOf(id) + (candidates.includes(id) ? "" : " (이 방에서 꺼짐)"), selected: to === id }))),
       h("label", { text: "줄 지시 (내가 쓴 문장만 지시로 전달된다)" }),
@@ -292,106 +804,1446 @@
       h(
         "div",
         { class: "row" },
-        h("button", { class: "primary", text: "배정", onclick: () => (String(draft(key)).trim() ? act(() => post("assign", { task_id: t.id, assignee: draft(toKey, t.assignee), body: draft(key) }), "배정했다").then((r) => r && S.drafts.delete(key)) : toast("줄 지시를 적는다", true)) }),
-        h("button", { text: "버리기", onclick: () => act(() => post("cancel", { task_id: t.id }), "제안을 버렸다") }),
+        h("button", {
+          class: "primary",
+          text: "배정",
+          onclick: () => {
+            const body = String(draft(key)).trim();
+            if (!body) return toast("줄 지시를 적는다", true);
+            if (body.length > TEXT_MAX) return toast(`지시가 ${TEXT_MAX.toLocaleString("ko-KR")}자를 넘는다(지금 ${body.length.toLocaleString("ko-KR")}자). 줄여서 보낸다`, true);
+            act(() => post("assign", { task_id: t.id, assignee: draft(toKey, t.assignee), body }), "배정했다").then((r) => r && S.drafts.delete(key));
+          },
+        }),
+        h("button", { text: "버리기", onclick: () => confirm("이 인계 제안을 버릴까?") && act(() => post("cancel", { task_id: t.id }), "제안을 버렸다") }),
       ),
-    );
+    ];
   }
 
-  function taskCard(t) {
-    if (t.status === "proposed") return h("div", { class: "card" }, h("p", { class: "title", text: t.title }), proposalBox(t));
-    const [label, tone] = STATUS[t.status] || [t.status, ""];
-    const open = S.openCards.has(t.id);
-    const notes = S.notes.filter((n) => n.task_id === t.id).reverse();
-    const asks = S.asks.filter((a) => a.task_id === t.id).reverse();
-    const active = t.status === "queued" || t.status === "claimed";
-    const meta = h(
-      "div",
-      { class: "meta" },
-      h("span", { text: `#${t.id}` }),
-      h("span", { class: "who", text: nameOf(t.assignee) }),
-      h("span", { class: `tag ${tone}`, text: label }),
-      t.urgent ? h("span", { class: "tag bad", text: "급함" }) : null,
-      t.late ? h("span", { class: "tag bad", text: "아직 안 가져감" }) : null,
-      t.stalled ? h("span", { class: "tag bad", text: "소식 없음" }) : null,
-      SOURCE[t.source] ? h("span", { class: "tag", text: SOURCE[t.source] + (t.parent_id ? ` ← #${t.parent_id}` : "") }) : null,
-      GRADE[t.grade] ? h("span", { class: "tag", text: GRADE[t.grade] }) : null,
-      h("span", { text: when(t.created_at) }),
-      t.status === "done" && t.source !== "direct" ? h("span", { text: `가져가기 ${span(t.claimed_after_sec)} · 완료 ${span(t.done_after_sec)}` }) : null,
-    );
-    const request = t.body && t.body !== t.title ? h("p", { class: "pre", text: t.body }) : null;
-    const tools = active
-      ? h(
-          "div",
-          {},
-          h("div", { class: "row" }, h("button", { class: "small", text: open ? "접기" : "대타·취소", onclick: () => (open ? S.openCards.delete(t.id) : S.openCards.add(t.id), S.ui++, render()) })),
-          open ? [reassignRow(t), h("div", { class: "row tight" }, h("button", { class: "small danger", text: "이 업무 취소", onclick: () => confirm("이 업무를 취소할까?") && act(() => post("cancel", { task_id: t.id }), "취소했다") }))] : null,
-        )
-      : null;
-    return h("div", { class: "card" }, meta, h("p", { class: "title", text: t.title }), request, notes.length ? h("ul", { class: "notes" }, notes.map((n) => h("li", { text: `${when(n.at)}  ${n.body}` }))) : null, asks.map(askBox), resultBox(t), tools);
+  // ---------- 채팅: 말풍선 ----------
+
+  // 카드(결과, 질문, 인계 제안)는 줄 폭을 다 쓰고 시각을 아래에 둔다. 좁은 화면에서 카드가 눌리지 않는다.
+  const WIDE_ITEM = new Set(["result", "ask", "proposal"]);
+  function msgEl(it, bubble, extra) {
+    const me = it.side === "me";
+    const col = h("div", { class: "col" }, !me && !it.cont ? h("div", { class: "name", text: nameOf(it.author) }) : null, h("div", { class: "line" }, bubble, h("span", { class: "time", text: clock(it.ms) })), extra || null);
+    return h("div", { class: `msg ${me ? "me" : ""} ${it.cont ? "cont" : ""} ${WIDE_ITEM.has(it.type) ? "wide" : ""}`.replace(/\s+/g, " ").trim() }, me ? null : it.cont ? h("span", { class: "gap" }) : avatar(it.author), col);
+  }
+  // 취소 결과를 그대로 알린다. 이미 끝난 업무는 닫을 것이 없다.
+  const cancelSaid = (r) => (r && r.canceled ? "취소했다" : "이미 끝났거나 닫힌 업무라 취소할 것이 없다");
+
+  function buildItem(it, room) {
+    if (it.type === "sys") return h("div", { class: "sys", text: it.text });
+    if (it.type === "mine") {
+      const first = it.tasks[0];
+      const parent = first.parent_id ? S.tasks.find((x) => x.id === first.parent_id) : null;
+      const flags = [first.urgent ? h("span", { class: "tag bad", text: "급함" }) : null, GRADE[first.grade] ? h("span", { class: "tag", text: GRADE[first.grade] }) : null, first.source === "handoff" ? h("span", { class: "tag", text: "이어받기" }) : null].filter(Boolean);
+      const bubble = h(
+        "button",
+        { class: "bubble", type: "button", title: "눌러서 자세히 보기", onclick: () => openSheet({ type: "msg", room: room.id, ids: it.tasks.map((t) => t.id) }) },
+        parent ? h("div", { class: "quoteline", text: `↪ ${nameOf(parent.assignee)}: ${one(parent.result?.summary || parent.title)}` }) : null,
+        flags.length ? h("div", { class: "label" }, flags) : null,
+        first.body || first.title,
+      );
+      const to = h("div", { class: "to" }, it.tasks.map((t) => h("span", { class: `chip ${stateOf(t)[1]}`, text: `${nameOf(t.assignee)} · ${stateOf(t)[0]}` })));
+      return msgEl(it, bubble, [filesEl(filesOfTasks(it.tasks)), to]);
+    }
+    if (it.type === "files") {
+      // 지워진 지 오래되어 목록에서 내려간 파일은 글만 남는다.
+      return msgEl(it, filesEl(filesOfNote(it.n.id)) || h("div", { class: "bubble mini", text: it.n.body }));
+    }
+    if (it.type === "peer") {
+      const t = it.t;
+      const [label, tone] = stateOf(t);
+      const bubble = h("button", { class: "bubble peer", type: "button", title: "눌러서 자세히 보기", onclick: () => openSheet({ type: "msg", room: room.id, ids: [t.id] }) }, h("div", { class: "label" }, icon("at", "sm"), `${nameOf(t.assignee)}에게 부탁`), t.body || t.title);
+      return msgEl(it, bubble, h("div", { class: "to" }, h("span", { class: `chip ${tone}`, text: `${nameOf(t.assignee)} · ${label === "완료" ? "답함" : label}` })));
+    }
+    if (it.type === "result") {
+      const t = it.t;
+      const r = t.result;
+      const body = String(r.body || "");
+      const long = body.length > 280 || body.split("\n").length > 8 || body.includes("|");
+      const open = S.expanded.has(it.key);
+      const label = t.source === "peer" ? `${nameOf(t.created_by)}의 부탁에 답` : t.source === "direct" ? `앱에서 직접 받은 일 · ${t.title}` : null;
+      const flip = () => {
+        if (open) S.expanded.delete(it.key);
+        else S.expanded.add(it.key);
+        // 맨 아래로 튀지 않게 한다. 펼친 카드의 머리가 보이는 자리에 둔다.
+        stick = false;
+        renderList(roomOf(room.id) || room);
+        const row = $("chatList").querySelector(`[data-item="${CSS.escape(it.key)}"]`);
+        if (row) row.scrollIntoView({ block: open ? "nearest" : "start" });
+      };
+      const bubble = h(
+        "div",
+        { class: "bubble card" },
+        // 머리줄: 끝난 일이라는 표시, 무엇에 대한 답인지, 업무 번호.
+        h("div", { class: "cardhead" }, h("span", { class: "done" }, icon("check"), "완료"), h("span", { class: "what", text: label || one(t.title) }), h("span", { class: "id", text: `#${t.id}` })),
+        h("p", { class: "title", text: r.summary }),
+        r.facts && r.facts.length ? h("ul", {}, r.facts.map((f) => h("li", { text: f }))) : null,
+        body && (!long || open) ? bodyView(body) : null,
+        body && long ? h("button", { class: "more", type: "button", text: open ? "본문 접기" : `본문 보기 (${body.length}자)`, onclick: flip }) : null,
+        r.location ? hint(`위치: ${r.location}`) : null,
+        r.remember ? hint(`기억할 것: ${r.remember}`) : null,
+        h("div", { class: "foot" }, t.source !== "direct" && t.done_after_sec !== null ? h("span", { text: `${span(t.done_after_sec)} 걸림` }) : null, GRADE[r.grade] ? h("span", { class: "tag", text: GRADE[r.grade] }) : null, h("button", { class: "more", type: "button", text: "답장", onclick: () => startReply(room.id, t.id) })),
+      );
+      return msgEl(it, bubble);
+    }
+    if (it.type === "prog") return msgEl(it, h("div", { class: "bubble prog" }, h("span", { class: "ptag", text: "진행" }), h("span", { text: it.n.body })));
+    if (it.type === "say") return msgEl(it, h("div", { class: "bubble", text: it.n.body }));
+    if (it.type === "ask") return msgEl(it, h("div", { class: `bubble ask ${it.a.kind === "approval" ? "approval" : ""} ${it.a.status === "open" ? "" : "closed"}`.replace(/\s+/g, " ").trim() }, askCard(it.a)));
+    if (it.type === "answer") return msgEl(it, h("div", { class: "bubble mini", text: answerText(it.a) }));
+    // 인계 제안: 머리띠(제안 표시)를 맨 위에 두고 그 아래에 제목과 내용을 둔다.
+    const [head, ...rest] = proposalCard(it.t);
+    return msgEl(it, h("div", { class: "bubble ask" }, head, h("p", { class: "title", text: it.t.title }), rest));
   }
 
-  // ---------- 탭: 방 ----------
+  function itemSig(it, cont, room) {
+    const c = cont ? 1 : 0;
+    switch (it.type) {
+      case "mine":
+        return JSON.stringify([c, it.tasks.map((t) => [t.id, t.assignee, stateOf(t)[0]]), fileSig(filesOfTasks(it.tasks))]);
+      case "files":
+        return JSON.stringify([c, fileSig(filesOfNote(it.n.id))]);
+      case "peer":
+        return JSON.stringify([c, it.t.assignee, stateOf(it.t)[0]]);
+      case "result":
+        return JSON.stringify([c, it.t.done_at, S.expanded.has(it.key)]);
+      case "ask":
+        return JSON.stringify([c, it.a.status, it.a.answer, it.a.delivered]);
+      case "answer":
+        return JSON.stringify([c, it.a.status, it.a.answer]);
+      case "proposal":
+        return JSON.stringify([c, it.t.assignee, membersOn(room.id)]);
+      case "sys":
+        return it.text;
+      default:
+        return String(c);
+    }
+  }
 
-  function composer(room) {
+  // 바뀐 줄만 새로 만들고, 그대로인 줄은 화면의 것을 그대로 둔다(쓰던 답이 지워지지 않는다).
+  const cache = new Map();
+  let cacheRoom = null;
+  let stick = true; // 맨 아래를 보고 있다
+  let lastLen = 0;
+  function patch(parent, els) {
+    // 사라질 줄을 먼저 뗀다. 그래야 그대로인 줄은 자리를 옮기지 않는다(옮기면 쓰던 칸의 커서와 한글 조합이 끊긴다).
+    const keep = new Set(els);
+    for (let c = parent.firstChild, next; c; c = next) {
+      next = c.nextSibling;
+      if (!keep.has(c)) c.remove();
+    }
+    let cur = parent.firstChild;
+    for (const el of els) {
+      if (el === cur) cur = cur.nextSibling;
+      else parent.insertBefore(el, cur);
+    }
+  }
+  function renderList(room) {
+    const list = $("chatList");
+    const fresh = cacheRoom !== room.id;
+    if (fresh) {
+      cache.clear();
+      cacheRoom = room.id;
+      list.replaceChildren();
+      stick = true;
+      lastLen = 0;
+    }
+    const items = tlOf(room.id);
+    const rows = [];
+    let prev = null;
+    let day = "";
+    for (const it of items) {
+      const d = new Date(it.ms).toDateString();
+      if (d !== day) {
+        day = d;
+        rows.push({ key: `day:${d}`, sig: d, build: () => h("div", { class: "day", text: dayLabel(it.ms) }) });
+        prev = null;
+      }
+      const bubble = it.type !== "sys";
+      const cont = !!(bubble && prev && prev.author === it.author && prev.side === it.side && it.ms - prev.ms < 180000);
+      rows.push({ key: it.key, sig: itemSig(it, cont, room), build: () => ((it.cont = cont), buildItem(it, room)) });
+      prev = bubble ? it : null;
+    }
+    if (!rows.length) rows.push({ key: "empty", sig: "", build: () => h("div", { class: "sys", text: "아직 대화가 없다. 아래에 메시지를 적어 시작한다." }) });
+    const els = [];
+    const alive = new Set();
+    for (const r of rows) {
+      let c = cache.get(r.key);
+      if (!c || c.sig !== r.sig) {
+        const el = r.build();
+        el.dataset.item = r.key;
+        if (!c && !fresh) el.classList.add("pop"); // 새로 올라온 줄만 떠오르며 나타난다(고쳐 그린 줄은 그대로 바뀐다)
+        c = { sig: r.sig, el };
+        cache.set(r.key, c);
+      }
+      els.push(c.el);
+      alive.add(r.key);
+    }
+    for (const k of [...cache.keys()]) if (!alive.has(k)) cache.delete(k);
+    const grew = items.length > lastLen;
+    lastLen = items.length;
+    patch(list, els);
+    if (stick) {
+      list.scrollTop = list.scrollHeight;
+      $("chatNew").hidden = true;
+      markRead(room.id);
+    } else if (grew && !fresh && items[items.length - 1].side !== "me") $("chatNew").hidden = false;
+  }
+
+  let headSig = "";
+  function renderHead(room) {
     const on = membersOn(room.id);
-    if (room.paused) return h("section", {}, h("h2", { text: "이 방은 멈춰 있다" }), h("p", { class: "hint", text: "짧은 시간에 글이 너무 많이 올라와 자동으로 멈췄거나 직접 멈춘 방이다. '확인' 탭에서 다시 연다." }));
-    if (!on.length) return h("section", {}, h("h2", { text: "지시 보내기" }), h("p", { class: "hint", text: "이 방에는 켜진 에이전트가 없다. 관제 탭에서 참가 스위치를 켠다." }));
-    const kTo = `to:${room.id}`;
-    const kArea = `area:${room.id}`;
-    const kText = `text:${room.id}`;
-    const kUrgent = `urgent:${room.id}`;
-    const kGrade = `grade:${room.id}`;
-    const to = draft(kTo, "auto");
-    const rnr = (S.data.rnr || []).filter((r) => r.id !== "quick");
-    const send = async (force) => {
-      const text = String(draft(kText)).trim();
-      if (!text) return toast("지시를 적는다", true);
-      const body = { room: room.id, body: text, urgent: !!draft(kUrgent, false), grade: draft(kGrade, "free"), force };
-      if (draft(kTo, "auto") === "auto") body.area = draft(kArea, rnr[0]?.id);
-      else body.assignee = draft(kTo);
+    const guests = room.members.filter((m) => m.enabled && m.guest).length;
+    const sig = JSON.stringify([room.id, room.name, room.paused, room.guide, room.lead, on, guests, isFull(), room.members, S.online]);
+    if (sig === headSig) return;
+    headSig = sig;
+    // 허브에 닿지 않는 동안에는 방 안에서도 알린다(새 글이 안 오는 이유를 알 수 있게).
+    const sub = S.online ? [`참가자 ${on.length}`, guests ? `손님 ${guests}` : null, room.lead ? `기본 담당 ${nameOf(room.lead)}` : "기본 담당 없음"].filter(Boolean).join(" · ") : "허브에 닿지 않는다. 다시 시도하는 중이다";
+    $("chatHead").replaceChildren(
+      iconBtn("back", "방 목록으로", closeRoom, "back"),
+      roomAvatar(room, "sm"),
+      h("div", { class: "mid" }, h("div", { class: "name", text: room.name }), h("div", { class: "sub", text: sub })),
+      iconBtn("users", "참가자와 초대", () => openSheet({ type: "members", room: room.id })),
+      iconBtn("pin", "방 지침", () => openSheet({ type: "guide", room: room.id })),
+    );
+    const pin = $("chatPin");
+    if (room.paused) {
+      pin.hidden = false;
+      pin.className = "bad";
+      fill(pin, h("span", { class: "text", text: "멈춘 방이다. 지시도 결과도 올라가지 않는다." }), isFull() ? h("button", { class: "small", text: "다시 열기", onclick: () => act(() => post("room", { id: room.id, paused: false }), "방을 다시 열었다") }) : null);
+    } else if (room.guide) {
+      pin.hidden = false;
+      pin.className = "";
+      pin.replaceChildren(h("button", { class: "pinbtn", type: "button", title: "방 지침 보기", onclick: () => openSheet({ type: "guide", room: room.id }) }, icon("pin", "sm"), h("span", { class: "text", text: `방 지침 · ${room.guide.split("\n")[0]}` })));
+    } else pin.hidden = true;
+  }
+
+  // 지금 누가 무엇을 하고 있는지. 입력란 바로 위에 보인다.
+  function renderWork(room) {
+    const el = $("chatWork");
+    const chips = [];
+    const tasks = S.tasks.filter((t) => t.room === room.id && (t.status === "claimed" || t.status === "queued")).sort((a, b) => a.id - b.id);
+    const waitingMe = new Set(S.asks.filter((a) => a.room === room.id && a.status === "open" && a.task_id).map((a) => a.task_id));
+    // 가장 최근에 시작된 일이 맨 앞에 온다.
+    for (const t of tasks.slice(-8).reverse()) {
+      const go = () => {
+        const target = $("chatList").querySelector(`[data-item="${t.source === "peer" ? `peer:${t.id}` : `mine:${t.group_id || t.id}`}"]`);
+        if (!target) return;
+        stick = false;
+        target.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      };
+      const who = [avatar(t.assignee, "xs")];
+      if (t.status === "claimed") {
+        const mine = waitingMe.has(t.id);
+        const note = S.notes.filter((n) => n.task_id === t.id && n.kind !== "system").sort((a, b) => b.id - a.id)[0];
+        chips.push(h("button", { class: "work", type: "button", onclick: go }, who, h("span", { class: `pulse ${mine ? "mine" : ""}`.trim() }), h("b", { text: nameOf(t.assignee) }), mine ? "내 답을 기다리는 중" : `작업 중 · ${elapsed(nowMs() - ms(t.claimed_at))}`, !mine && note ? h("span", { class: "note", text: `— ${one(note.body)}` }) : null));
+      } else {
+        chips.push(h("button", { class: "work", type: "button", onclick: go }, who, h("span", { class: "pulse wait" }), h("b", { text: nameOf(t.assignee) }), `${t.first_seen_at ? "읽음, 시작 전" : "아직 안 읽음"} · ${elapsed(nowMs() - ms(t.created_at))}`));
+      }
+    }
+    el.hidden = !chips.length;
+    el.replaceChildren(...chips);
+  }
+
+  // ---------- 채팅: 입력란 ----------
+
+  // 이 메시지를 누가 받게 되는지 미리 보여 준다. 허브가 같은 순서로 정한다.
+  function resolveTo(room, text) {
+    const on = membersOn(room.id);
+    const picked = S.picked.get(room.id);
+    if (picked === "all") return { ids: on, why: "모두에게" };
+    if (Array.isArray(picked) && picked.length) {
+      // 고른 뒤에 꺼진 에이전트는 빼고 보여 준다. 보낼 때도 여기서 보인 사람에게만 간다.
+      const ids = picked.filter((id) => on.includes(id));
+      return ids.length ? { ids, why: "직접 고름", skipped: picked.filter((id) => !on.includes(id)) } : { ids: [], why: "고른 에이전트가 이 방에서 꺼져 있다" };
+    }
+    const called = mentionsIn(text, S.data.agents);
+    const inRoom = called.filter((id) => on.includes(id));
+    const skipped = called.filter((id) => !on.includes(id));
+    if (inRoom.length) return { ids: inRoom, why: "글에서 부른 이름", skipped };
+    if (called.length) return { ids: [], why: "부른 에이전트가 이 방에서 꺼져 있다", skipped: [] };
+    const reply = S.tasks.find((t) => t.id === S.replyTo.get(room.id));
+    if (reply && on.includes(reply.assignee)) return { ids: [reply.assignee], why: "답장" };
+    if (room.lead && on.includes(room.lead)) return { ids: [room.lead], why: "기본 담당" };
+    return { ids: [], why: room.lead ? "기본 담당이 꺼져 있다" : "기본 담당이 없다" };
+  }
+
+  function updateTo(room) {
+    const row = $("toRow");
+    if (!row) return;
+    const text = String(draft(`text:${room.id}`));
+    // 글 없이 파일만 보낼 때는 받는 사람이 없다. 업무를 만들지 않고 방에 올려 둔다.
+    const only = !text.trim() && (S.attach.get(room.id) || []).length > 0;
+    const r = only ? { ids: [], why: "" } : resolveTo(room, text);
+    const sig = JSON.stringify([r, only, S.urgent.get(room.id), S.grade.get(room.id)]);
+    if (row.dataset.sig === sig) return;
+    row.dataset.sig = sig;
+    const open = () => openSheet({ type: "to", room: room.id });
+    const kids = [h("span", { text: "받는 사람" })];
+    if (only) kids.push(h("span", { class: "flag", text: "없음" }), h("span", { text: "글 없이 파일만 보내면 업무 없이 방의 파일함에 올라간다" }));
+    else if (r.ids.length) for (const id of r.ids) kids.push(h("button", { class: "pick", type: "button", onclick: open }, avatar(id, "xs"), nameOf(id)));
+    else kids.push(h("button", { class: "pick none", type: "button", onclick: open, text: "고르기" }));
+    if (!only) kids.push(h("span", { text: r.why }));
+    if (r.skipped && r.skipped.length) kids.push(h("span", { class: "tag bad", text: `${r.skipped.map(nameOf).join(", ")} 꺼짐` }));
+    if (S.urgent.get(room.id)) kids.push(h("span", { class: "tag bad", text: "급함" }));
+    if (GRADE[S.grade.get(room.id)]) kids.push(h("span", { class: "tag", text: GRADE[S.grade.get(room.id)] }));
+    row.replaceChildren(...kids);
+  }
+
+  function grow(ta) {
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight + 2, 140)}px`;
+  }
+  // 글 칸은 방마다 한 번만 만든다. 다시 그릴 때는 주변(답장 줄, 메뉴)만 갈아 끼운다.
+  // 글 칸을 새로 만들면 보내는 동안 친 글이 지워지고 한글 조합이 끊긴다.
+  // att: 붙여 둔 파일 줄, bar: 글 칸 위의 알림 줄(보내기를 세는 중, 읽는 중), pick: 파일 고르는 칸, send: 보내기 단추.
+  const BOX_EMPTY = { room: null, ta: null, reply: null, plus: null, mic: null, menu: null, att: null, bar: null, pick: null, send: null };
+  const box = { ...BOX_EMPTY };
+  const textBox = (room) => (box.room === room.id && box.ta && box.ta.isConnected ? box.ta : null);
+  function setText(room, value) {
+    const key = `text:${room.id}`;
+    if (value) S.drafts.set(key, value);
+    else S.drafts.delete(key);
+    const ta = textBox(room);
+    if (!ta) return;
+    ta.value = value;
+    grow(ta);
+    updateTo(room);
+  }
+
+  // ---------- 채팅: 음성 입력 ----------
+
+  // 브라우저의 음성 인식으로 말을 글로 바꿔 글 칸에 넣는다.
+  // 말이 끝나고 3초가 지나면 저절로 보낸다(설정에서 끌 수 있다). 그 전에 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.
+  // 잘못 알아들은 말이 그대로 지시가 되지 않게, 세는 동안 글 칸의 글과 남은 시간을 보여 준다.
+  const speechOf = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  // base: 이번 듣기를 시작할 때 글 칸에 있던 글. said: 이번 듣기에서 들은 말. drop: 끄면서 뒤에 오는 말은 버리기로 했다.
+  // noauto: 내가 끈 것이 아니다(답 읽어 주기, 화면 떠남). 하던 말은 글 칸에 남기되 저절로 보내지 않는다.
+  // counted: 이번에 들은 말로 이미 한 번 세기 시작했다. again: 말소리가 들려 세기를 멈췄다(알아들은 말 없이 끝나면 다시 센다).
+  const voice = { rec: null, room: null, want: false, heard: false, base: "", said: "", drop: false, broken: false, noauto: false, counted: false, again: false };
+  const VOICE_ERR = {
+    "not-allowed": "마이크 사용이 막혀 있다. 브라우저의 사이트 설정에서 마이크를 허용한다",
+    "service-not-allowed": "이 브라우저에서는 음성 인식을 쓸 수 없다. 자판의 마이크를 쓴다",
+    "audio-capture": "마이크를 찾지 못했다",
+    network: "음성 인식 서비스에 닿지 않는다. 자판의 마이크를 쓰거나 글로 적는다",
+    "language-not-supported": "이 브라우저는 한국어 음성 인식을 지원하지 않는다",
+  };
+  function joinSpeech(a, b) {
+    const x = String(a || "");
+    const y = String(b || "").trim();
+    if (!y) return x;
+    return !x || /\s$/.test(x) ? x + y : `${x} ${y}`;
+  }
+  // 3초 세기. 세는 동안 글 칸 위에 알림 줄이 뜨고 보내기 단추가 뛴다.
+  const AUTO_MS = 3000;
+  const auto = { room: null, timer: 0, at: 0 };
+  // later: 알림 줄을 걷는 것은 뒤로 미룬다(화면을 누르는 도중에 줄이 사라지면 그 위의 것들이 내려와 엉뚱한 곳이 눌린다).
+  function disarm(later = false) {
+    voice.again = false; // 내가 멈춘 것이면 다시 세지 않는다
+    if (!auto.timer) return;
+    clearTimeout(auto.timer);
+    Object.assign(auto, { room: null, timer: 0 });
+    if (!later) return drawBar();
+    // 줄의 자리는 손을 뗄 때까지 남기고 보이지만 않게 한다. 보내기 단추의 표시는 바로 끈다.
+    const bar = box.bar && box.bar.firstElementChild;
+    if (bar) bar.classList.add("gone");
+    if (box.send) box.send.classList.remove("soon");
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      for (const t of ["pointerup", "pointercancel"]) window.removeEventListener(t, finish, true);
+      setTimeout(drawBar, 150); // 이 누름의 click이 지나간 뒤에 걷는다(터치에서는 손을 뗀 신호와 click이 따로 온다)
+    };
+    for (const t of ["pointerup", "pointercancel"]) window.addEventListener(t, finish, true);
+    setTimeout(finish, 1500); // 손을 떼는 신호를 못 받아도 줄은 걷는다
+  }
+  // 이 방에 답을 기다리는 승인 요청이 있으면 말로 한 글을 저절로 보내지 않는다.
+  // 읽어 준 승인 요청에 "승인"이라고 답한 말이 새 지시로 나가, 비서가 승인으로 받아들이는 일을 막는다. 승인과 거절은 카드에서만 한다.
+  const approvalOpen = (roomId) => S.asks.some((a) => a.room === roomId && a.status === "open" && a.kind === "approval");
+  let heldAt = 0;
+  function holdAuto() {
+    if (Date.now() - heldAt < 8000) return;
+    heldAt = Date.now();
+    toast("승인 요청이 열려 있어 자동으로 보내지 않는다.\n승인과 거절은 카드에서 하고, 글은 보내기 단추로 보낸다", true);
+  }
+  function arm(roomId) {
+    clearTimeout(auto.timer);
+    Object.assign(auto, { room: null, timer: 0 });
+    if (approvalOpen(roomId)) {
+      drawBar();
+      return holdAuto();
+    }
+    auto.room = roomId;
+    auto.at = Date.now();
+    auto.timer = setTimeout(() => {
+      Object.assign(auto, { room: null, timer: 0 });
+      drawBar();
+      const room = roomOf(roomId);
+      // 세는 동안 방을 옮겼거나 창을 열었거나 화면을 떠났으면 보내지 않는다. 글은 글 칸에 남는다.
+      if (!room || S.tab !== "chat" || S.room !== roomId || S.sheet || document.hidden || S.composing) return;
+      if (!String(draft(`text:${roomId}`)).trim()) return;
+      if (approvalOpen(roomId)) return holdAuto(); // 세는 사이에 승인 요청이 왔다
+      if (voice.rec) stopVoice(true); // 보낸 뒤에는 마이크를 끈다. 다음 말은 마이크를 다시 눌러 시작한다
+      send(room);
+    }, AUTO_MS);
+    drawBar();
+  }
+
+  // 답 읽어 주기: 열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다.
+  // 진행 글과 긴 본문은 읽지 않는다. 승인과 거절은 소리로 받지 않고 화면에서만 한다.
+  const synth = () => ("speechSynthesis" in window && "SpeechSynthesisUtterance" in window ? window.speechSynthesis : null);
+  // room: 읽고 있는 방. said: 이미 읽었거나 읽지 않기로 한 줄. left: 읽을 차례를 기다리는 글의 수. gen: 그만 읽기를 누를 때마다 오른다.
+  // from: 지금 읽는 글이 온 방(안내 말은 null). off: 허브에 닿지 않기 시작한 시각.
+  const speech = { room: null, said: new Set(), left: 0, who: "", gen: 0, from: null, off: 0 };
+  function stopSpeak() {
+    const sy = synth();
+    speech.gen++;
+    if (sy) sy.cancel();
+    Object.assign(speech, { left: 0, who: "", from: null });
+    drawBar();
+  }
+  function speakText(who, text) {
+    const sy = synth();
+    if (!sy) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "ko-KR";
+    // 기기에 들어 있는 한국어 음성을 먼저 쓴다(온라인 음성은 읽을 글을 그 서비스로 보낸다).
+    const ko = sy.getVoices().filter((v) => /^ko([-_]|$)/i.test(v.lang));
+    const voiceKo = ko.find((v) => v.localService) || ko[0];
+    if (voiceKo) u.voice = voiceKo;
+    const gen = speech.gen;
+    u.onstart = () => {
+      if (gen !== speech.gen) return;
+      speech.who = who;
+      drawBar();
+    };
+    const end = () => {
+      if (gen !== speech.gen) return;
+      speech.left = Math.max(0, speech.left - 1);
+      if (speech.left) return;
+      Object.assign(speech, { who: "", from: null });
+      drawBar();
+    };
+    u.onend = end;
+    u.onerror = end;
+    speech.left++;
+    sy.speak(u);
+  }
+  function speakable(it) {
+    const cut = (s, n) => {
+      const t = one(s);
+      return t.length > n ? `${t.slice(0, n)}. 이하 줄임` : t;
+    };
+    // '가명본'이나 '요약만' 등급으로 보낸 일의 글은 내용을 소리 내어 읽지 않는다. 왔다는 것만 알린다.
+    const graded = (taskId, own) => {
+      const t = taskId ? S.tasks.find((x) => x.id === taskId) : null;
+      return [own, t && t.grade].some((g) => g && g !== "free");
+    };
+    const who = nameOf(it.author);
+    // 에이전트끼리 주고받은 부탁의 답은 읽지 않는다.
+    if (it.type === "result" && it.t.source !== "peer") return graded(it.t.id, it.t.result.grade) ? `${who}의 답이 왔다. 화면에서 확인한다` : `${who}의 답. ${cut(it.t.result.summary, 240)}`;
+    if (it.type === "say") return graded(it.n.task_id) ? `${who}의 글이 왔다. 화면에서 확인한다` : `${who}. ${cut(it.n.body, 200)}`;
+    if (it.type === "ask" && it.a.status === "open") {
+      const kind = it.a.kind === "approval" ? "승인 요청" : "질문";
+      if (graded(it.a.task_id)) return `${who}의 ${kind}이 왔다. 화면에서 확인한다`;
+      return it.a.kind === "approval" ? `${who}의 승인 요청. ${cut(it.a.question, 200)}. 승인은 화면에서 한다` : `${who}의 질문. ${cut(it.a.question, 200)}`;
+    }
+    return "";
+  }
+  // 방을 처음 열 때, 읽어 주기를 꺼 둔 동안, 화면을 떠나 있는 동안 온 글은 읽지 않은 채 넘긴다. 켜 둔 방에 새로 올라온 글만 읽는다.
+  function readAloud(room) {
+    // 화면을 떠나 있으면 읽던 자리를 잊는다. 돌아왔을 때 그사이 쌓인 글은 읽은 것으로 치고 그 뒤에 오는 글부터 읽는다.
+    if (document.hidden) return void (speech.room = null);
+    // 허브에 1분 넘게 닿지 않다가 다시 닿았을 때도 같다(밀린 답을 한꺼번에 읽지 않는다).
+    if (!S.online) return void (speech.off = speech.off || Date.now());
+    if (speech.off) {
+      if (Date.now() - speech.off > 60000) speech.room = null;
+      speech.off = 0;
+    }
+    const items = tlOf(room.id);
+    const first = speech.room !== room.id;
+    if (first) {
+      speech.room = room.id;
+      speech.said.clear();
+    }
+    if (first || !PREF.speak) {
+      for (const it of items) speech.said.add(it.key);
+      return;
+    }
+    let n = 0;
+    for (const it of items) {
+      if (speech.said.has(it.key)) continue;
+      speech.said.add(it.key);
+      const text = speakable(it);
+      if (!text || ++n > 3) continue; // 한꺼번에 많이 오면 앞의 셋만 읽는다
+      if (voice.rec) {
+        // 읽는 소리를 마이크가 다시 듣지 않게 듣기를 끈다. 하던 말은 글 칸에 남기고, 저절로 보내지는 않는다.
+        stopVoice(false, true);
+        disarm(); // 세던 보내기도 멈춘다. 글은 글 칸에 남는다
+        toast("답을 읽는 동안 마이크를 껐다. 하던 말은 글 칸에 남아 있다");
+      }
+      speech.from = room.id;
+      speakText(nameOf(it.author), text);
+    }
+  }
+  function toggleSpeak(room) {
+    if (!synth()) return toast("이 브라우저는 글을 소리로 읽어 주지 못한다", true);
+    if (!PREF.speak && !localStorage.getItem("office.speakok")) {
+      if (!confirm("답 읽어 주기를 켤까?\n\n열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다. 주변 사람에게 들릴 수 있다.\n기기에 한국어 음성이 없으면 브라우저의 온라인 음성을 쓰며, 그때는 읽을 글이 그 서비스로 보내진다.\n승인과 거절은 화면에서만 한다.")) return;
+      localStorage.setItem("office.speakok", "1");
+    }
+    setPref("speak", !PREF.speak);
+    if (PREF.speak) {
+      if (voice.rec) stopVoice(true); // 켰다는 안내 말을 마이크가 받아 적지 않게 한다
+      disarm();
+      speakText("", "답 읽어 주기를 켰다");
+      toast("답 읽어 주기를 켰다. 열어 둔 방에 새로 온 답을 읽는다");
+    } else {
+      stopSpeak();
+      toast("답 읽어 주기를 껐다");
+    }
+    if (room) renderComposer(roomOf(room.id) || room, true);
+    else render(true);
+  }
+
+  // 글 칸 위의 알림 줄: 보내기를 세는 중이거나 답을 읽는 중일 때만 보인다.
+  function drawBar() {
+    if (!box.bar) return;
+    const hold = (e) => e.preventDefault(); // 단추를 눌러도 글 칸의 커서와 자판이 그대로 있게 한다
+    const counting = !!auto.timer && auto.room === box.room;
+    // 같은 알림 줄이면 다시 만들지 않는다(다시 만들면 줄어드는 막대가 처음부터 다시 줄어든다).
+    const kind = counting ? `count:${auto.at}` : speech.who ? `say:${speech.who}` : "";
+    if (box.bar.dataset.kind !== kind) {
+      box.bar.dataset.kind = kind;
+      let el = null;
+      if (counting) {
+        const line = h("span", { class: "fillbar" });
+        line.style.animationDelay = `-${Math.max(0, Date.now() - auto.at)}ms`; // 늦게 그려도 남은 시간만큼만 줄어든다
+        // 알림 줄 어디를 눌러도 취소된다. 취소하면 듣기도 끈다. 늦게 도착한 말이 다시 세기를 시작하지 않게 한다.
+        el = h("div", { class: "vbar count", role: "status", onpointerdown: hold, onmousedown: hold, onclick: () => (disarm(), voice.rec && stopVoice(true)) }, h("span", { class: "text", text: "말이 끝났다. 3초 뒤에 보낸다" }), h("button", { class: "small", type: "button", text: "취소" }), line);
+      } else if (speech.who) {
+        el = h("div", { class: "vbar say", role: "status" }, icon("speaker", "sm"), h("span", { class: "text", text: `${speech.who}의 글을 읽는 중` }), h("button", { class: "small", type: "button", text: "그만", onpointerdown: hold, onmousedown: hold, onclick: stopSpeak }));
+      }
+      fill(box.bar, el);
+    }
+    if (box.send) box.send.classList.toggle("soon", counting);
+    if (stick) $("chatList").scrollTop = $("chatList").scrollHeight;
+  }
+
+  function micState() {
+    if (!box.mic) return;
+    const on = voice.want && voice.room === box.room;
+    const label = on ? "음성 입력 끄기" : "음성 입력";
+    box.mic.classList.toggle("on", on);
+    box.mic.setAttribute("aria-pressed", String(on));
+    box.mic.setAttribute("aria-label", label);
+    box.mic.title = label;
+    box.mic.hidden = voice.broken;
+    if (box.ta) box.ta.placeholder = placeholder(on);
+  }
+  // drop이 참이면 아직 확정되지 않은 말은 버린다(보내기, 방 나가기). 거짓이면 듣던 말까지 받고 끈다.
+  // noauto가 참이면 끄면서 받은 말로는 3초 세기를 시작하지 않는다(내가 끈 것이 아닐 때 쓴다).
+  function stopVoice(drop, noauto = false) {
+    voice.want = false;
+    const rec = voice.rec;
+    if (rec) {
+      if (drop) voice.drop = true; // 끈 뒤에 늦게 도착한 말이 글 칸을 덮지 않게 한다
+      if (noauto) voice.noauto = true;
       try {
-        const r = await post("task", body);
-        S.drafts.delete(kText);
-        S.drafts.delete(kUrgent);
-        toast(`${nameOf(r.assignee)}에게 보냈다 (#${r.task.id})`);
-        S.ui++;
-        await refresh(true);
-        render(true);
-      } catch (e) {
-        if (e.code === "daily_cap" && confirm(`${e.message}\n그래도 보낼까?`)) return send(true);
-        toast(e.message, true);
+        if (drop) rec.abort();
+        else rec.stop();
+      } catch {
+        // 이미 멈춘 상태다.
+      }
+      // 끝났다는 신호(onend)를 주지 않는 브라우저에서도 마이크 단추가 죽지 않게 한다. 듣던 말을 받는 경우에는 마지막 결과가 올 시간을 더 준다.
+      setTimeout(
+        () => {
+          if (voice.rec !== rec) return;
+          voice.rec = null;
+          micState();
+        },
+        drop ? 1500 : 4000,
+      );
+    }
+    micState();
+  }
+  function startVoice(room) {
+    const Speech = speechOf();
+    if (!Speech) return toast("이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다", true);
+    if (voice.rec) return; // 앞의 듣기가 아직 끝나는 중이다
+    // 보내는 방식이 바뀌었으므로(자동 보내기) 예전에 동의한 기기에도 한 번 더 알린다.
+    if (localStorage.getItem("office.voice") !== "2") {
+      const how = PREF.autosend
+        ? "바뀐 글은 글 칸에 들어가고, 말이 끝난 뒤 3초가 지나면 자동으로 보낸다.\n그 전에 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다(자동 보내기는 설정에서 끌 수 있다)."
+        : "바뀐 글은 글 칸에만 들어가고, 보내기는 직접 누른다(설정에서 자동 보내기를 켤 수 있다).";
+      if (!confirm(`음성 입력을 켤까?\n\n말한 소리는 이 브라우저의 음성 인식 서비스로 보내져 글로 바뀐다(크롬은 구글의 서비스를 쓴다). 비밀번호나 민감한 내용은 말하지 않는다.\n${how}`)) return;
+      localStorage.setItem("office.voice", "2");
+    }
+    stopSpeak(); // 읽어 주는 소리를 마이크가 듣지 않게 한다
+    const rec = new Speech();
+    rec.lang = "ko-KR";
+    rec.interimResults = true;
+    rec.continuous = false; // 한 문장씩 받는다. 길게 듣기는 폰에서 같은 말이 겹쳐 들어오는 일이 있다
+    rec.maxAlternatives = 1;
+    const kText = `text:${room.id}`;
+    Object.assign(voice, { rec, room: room.id, want: true, heard: false, base: String(draft(kText)), said: "", drop: false, noauto: false, counted: false, again: false });
+    // 세는 중에 다시 말소리가 들리면 세기를 멈춘다(말이 글로 바뀌어 오기 전에 3초가 차서 앞 토막만 나가는 일을 막는다).
+    rec.onspeechstart = () => {
+      if (voice.rec !== rec || !auto.timer) return;
+      disarm();
+      voice.again = true;
+    };
+    rec.onresult = (e) => {
+      if (voice.rec !== rec || voice.drop) return;
+      // 한 번의 듣기(한 문장)에서 받은 결과로 덮어쓴다. 앞 결과에 덧붙이지 않는다.
+      // 확정된 말은 가장 최근 것 하나만 쓴다. 안드로이드는 같은 말을 점점 길게, 모두 '확정'으로 다시 보내는 일이 있어 이어 붙이면 겹쳐 쌓인다.
+      // 아직 확정되지 않은 말은 이어 붙인다. PC 크롬은 말하는 동안 앞 토막과 뒤 토막을 나눠 준다.
+      let fin = "";
+      let soft = "";
+      for (let i = 0; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (!r || !r[0]) continue;
+        if (r.isFinal) fin = r[0].transcript;
+        else soft += r[0].transcript;
+      }
+      if (!fin && !soft) return;
+      // 확정되지 않은 말이 확정된 말을 이미 담고 있으면(같은 말을 길게 다시 보낸 경우) 긴 쪽만 쓴다.
+      voice.said = fin && soft.trim().startsWith(fin.trim()) ? soft : joinSpeech(fin, soft);
+      if (fin) voice.heard = true;
+      const now = roomOf(voice.room);
+      if (!now) return;
+      setText(now, joinSpeech(voice.base, voice.said));
+      // 말이 한 토막 끝났으면 3초를 세기 시작한다. 이어서 말하면 세던 것을 멈추고, 그 말이 끝나면 다시 센다.
+      if (!PREF.autosend) return;
+      if (voice.noauto) return disarm(); // 내가 끈 것이 아니다. 끊긴 말을 저절로 보내지 않는다
+      if (fin && !soft.trim()) {
+        voice.counted = true;
+        arm(now.id);
+      } else {
+        voice.counted = false;
+        disarm();
       }
     };
+    rec.onerror = (e) => {
+      if (voice.rec !== rec) return;
+      voice.want = false;
+      if (e.error === "no-speech" || e.error === "aborted") return;
+      toast(VOICE_ERR[e.error] || `음성 입력이 멈췄다 (${e.error})`, true);
+      // 이 브라우저에서 쓸 수 없는 것으로 드러났으면 단추를 감춘다(누를 때마다 오류만 뜨지 않게). 앱을 다시 열면 다시 보인다.
+      if (e.error === "service-not-allowed" || e.error === "language-not-supported") {
+        voice.broken = true;
+        micState();
+      }
+    };
+    rec.onend = () => {
+      if (voice.rec !== rec) return;
+      // 이번 듣기에서 받은 말을 글 칸의 글로 굳힌다. 다음 듣기는 여기에 이어 붙인다.
+      if (!voice.drop) voice.base = String(draft(kText));
+      // 확정 신호 없이 끝난 말도 끝난 말이다. 이 말로 아직 세지 않았으면 여기서 센다(이미 세다가 내가 멈춘 것은 다시 세지 않는다).
+      // 말소리가 들려 세기를 멈췄는데 알아들은 말이 없이 끝났을 때도 다시 센다.
+      const tail = !voice.drop && ((!!voice.said.trim() && !voice.counted) || voice.again);
+      Object.assign(voice, { said: "", counted: false, again: false });
+      if (tail && PREF.autosend && !voice.noauto && !auto.timer && roomOf(room.id) && String(draft(kText)).trim()) arm(room.id);
+      // 방금 한 문장을 들었으면 이어서 듣는다. 아무 말도 없었으면 끈다(혼자 켜진 채로 남지 않는다).
+      if (voice.want && voice.heard && !voice.drop && !document.hidden) {
+        voice.heard = false;
+        try {
+          rec.start();
+          return;
+        } catch {
+          // 다시 켜지 못하면 끈다.
+        }
+      }
+      voice.rec = null;
+      voice.want = false;
+      micState();
+    };
+    try {
+      rec.start();
+    } catch {
+      voice.rec = null;
+      voice.want = false;
+      toast("음성 입력을 켜지 못했다", true);
+    }
+    micState();
+  }
+
+  // ---------- 채팅: 파일 붙이기 ----------
+
+  // 파일은 고르거나, 붙여 넣거나, 끌어다 놓는 즉시 올리기 시작한다. 다 올라간 파일은 다음에 보내는 메시지에 붙는다.
+  // 붙여 둔 파일은 보내기 전까지 방의 비서에게 보이지 않는다. 붙이지 않고 둔 파일은 허브가 2시간 뒤에 치운다.
+  const BAD_FILE = /\.(exe|msi|msix|bat|cmd|com|scr|pif|cpl|vbs|vbe|jse|wsf|wsh|wsc|sct|ps1|psm1|jar|apk|dmg|pkg|deb|rpm|lnk|url|scf|reg|dll|sys|hta|chm|msc|iso|img|appx)$/i; // 허브와 같은 목록
+  // 파일 이름에서 보이지 않는 글자와 글자 방향을 뒤집는 글자를 뺀다(확인 창과 화면에서 확장자를 속이지 못하게). 허브도 같은 일을 한다.
+  const cleanName = (s) => one(String(s || "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")) || "이름 없는 파일";
+  const shortName = (s) => (s.length > 80 ? `${s.slice(0, 80)}…` : s);
+  const LOCAL_PIC = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+  let attSeq = 0;
+  // 지금 이 기기에서 이 방에 파일을 올릴 수 없는 까닭. 올릴 수 있으면 빈 글이다.
+  function uploadBlock(room) {
+    const st = S.storage;
+    if (!st || !st.ready) return "파일 저장소가 아직 준비되지 않았다";
+    if (!st.can_upload) return "이 기기(제한 기기)에서는 파일을 올릴 수 없다. 보기와 내려받기만 된다";
+    if (room.paused) return "멈춘 방이다. 다시 연 뒤에 올린다";
+    if (!membersOn(room.id).length) return "이 방에는 켜진 에이전트가 없다";
+    return "";
+  }
+  function pickFiles(room, images) {
+    const why = uploadBlock(room);
+    if (why) return toast(why, true);
+    if (!box.pick || box.room !== room.id) return;
+    box.pick.accept = images ? "image/*" : "";
+    box.pick.click();
+  }
+  // 붙여 넣은 그림은 이름이 모두 image.png다. 구별되게 시각을 붙인다.
+  function nameFor(file) {
+    const name = cleanName(file.name);
+    if (!/^image\.(png|jpe?g|gif|webp)$/i.test(name)) return name;
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, "0");
+    return `그림_${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}${name.slice(name.lastIndexOf("."))}`;
+  }
+  function addFiles(room, picked) {
+    const why = uploadBlock(room);
+    if (why) return toast(why, true);
+    const st = S.storage;
+    const list = S.attach.get(room.id) || [];
+    const ok = [];
+    const no = [];
+    for (const file of picked) {
+      const whole = cleanName(file.name);
+      const name = shortName(whole);
+      if (!file.size) no.push(`${name}: 빈 파일이거나 폴더다`);
+      else if (file.size > st.max_file) no.push(`${name}: ${sizeText(st.max_file)}를 넘는다 (${sizeText(file.size)})`);
+      else if (BAD_FILE.test(whole)) no.push(`${name}: 실행 파일과 설치 파일은 올릴 수 없다`); // 줄인 이름이 아니라 전체 이름의 확장자를 본다
+      else if (list.length + ok.length >= st.per_message) no.push(`${name}: 한 번에 ${st.per_message}개까지 붙인다`);
+      else ok.push(file);
+    }
+    if (no.length) toast(no.slice(0, 3).join("\n") + (no.length > 3 ? `\n그 밖에 ${no.length - 3}개` : ""), true);
+    if (!ok.length) return;
+    const on = membersOn(room.id);
+    // 업무 방에는 고객사 자료가 섞이기 쉽다. 올리기 전에(파일이 이 기기를 떠나기 전에) 한 번 묻는다.
+    if (
+      room.kind === "company" &&
+      !confirm(`${room.name}에 파일 ${ok.length}개를 올린다.\n${ok.slice(0, 5).map((f) => `· ${shortName(cleanName(f.name))}`).join("\n")}${ok.length > 5 ? `\n· 그 밖에 ${ok.length - 5}개` : ""}\n\n이 방의 비서 ${on.length}명(${on.map(nameOf).join(", ")})이 볼 수 있다.\n고객사 원문이 아닌 가명본이 맞는가? 맞으면 [확인]을 누른다.`)
+    )
+      return;
+    for (const file of ok) {
+      const a = { key: `a${++attSeq}`, name: nameFor(file), size: file.size, mime: file.type || "application/octet-stream", file, status: "up", id: null, progress: 0, error: "", thumb: LOCAL_PIC.has(file.type) ? URL.createObjectURL(file) : "", xhr: null, bar: null, dead: false };
+      list.push(a);
+      upload(room.id, a);
+    }
+    S.attach.set(room.id, list);
+    drawAttach(room.id);
+  }
+  // 허브가 내준 주소로 파일을 올린다. 그 주소로는 기기 열쇠를 보내지 않는다(허브가 정해 준 머리말만 보낸다).
+  function putFile(url, how, a) {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      a.xhr = x;
+      x.open(how.method || "PUT", url);
+      for (const [k, v] of Object.entries(how.headers || {})) x.setRequestHeader(k, v);
+      x.timeout = 10 * 60000;
+      x.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        a.progress = e.loaded / e.total;
+        if (a.bar) a.bar.value = a.progress;
+      };
+      x.onload = () => (x.status >= 200 && x.status < 300 ? resolve() : reject(new Error(`올리지 못했다 (저장소 응답 ${x.status})`)));
+      x.onerror = () => reject(new Error("올리는 중에 연결이 끊겼다"));
+      x.ontimeout = () => reject(new Error("올리는 데 너무 오래 걸려 멈췄다"));
+      x.onabort = () => reject(new Error("올리기를 그만뒀다"));
+      x.send(a.file);
+    });
+  }
+  // 뺀 파일이 이미 올라가 있으면 지운다(전체 권한 기기만 지울 수 있다. 못 지운 것은 허브가 2시간 뒤에 치운다).
+  function dropUploaded(a) {
+    if (a.id && isFull()) post("file-delete", { id: a.id }).catch(() => {});
+  }
+  async function upload(roomId, a) {
+    Object.assign(a, { status: "up", progress: 0, error: "", id: null, used: false });
+    try {
+      const st = await post("file-start", { room: roomId, name: a.name, size: a.size, mime: a.mime });
+      a.id = st.file.id;
+      if (a.dead) return dropUploaded(a);
+      await putFile(hubUrl(st.upload.url), st.upload, a);
+      await post("file-done", { id: a.id });
+      if (a.dead) return dropUploaded(a);
+      a.status = "ready";
+    } catch (e) {
+      if (a.dead) return;
+      a.status = "fail";
+      a.error = e.message || "올리지 못했다";
+    } finally {
+      a.xhr = null;
+    }
+    drawAttach(roomId);
+  }
+  function removeAttach(roomId, a) {
+    a.dead = true;
+    // 보냈는지 확인하지 못한 전송에 든 파일은 허브에서 지우지 않는다(실제로는 올라가 있을 수 있다. 줄에서만 뺀다).
+    // 허브가 이미 대화에 올라갔다고 알린 전송에 든 파일(a.used)도 같다.
+    const maybeSent = a.used || unsure.get(roomId)?.files.includes(a.id);
+    if (a.xhr) a.xhr.abort();
+    else if (a.status === "ready" && !maybeSent) dropUploaded(a);
+    if (a.thumb) URL.revokeObjectURL(a.thumb);
+    S.attach.set(roomId, (S.attach.get(roomId) || []).filter((x) => x !== a));
+    drawAttach(roomId);
+  }
+  // 이미 대화에 올라간 파일을 붙여 둔 줄에서 걷는다.
+  function dropAttached(roomId, ids) {
+    const list = S.attach.get(roomId) || [];
+    for (const a of list) if (ids.includes(a.id) && a.thumb) URL.revokeObjectURL(a.thumb);
+    S.attach.set(roomId, list.filter((a) => !ids.includes(a.id)));
+    drawAttach(roomId);
+  }
+  // 붙여 둔 파일 줄. 글 칸 위에 보인다. 올리는 동안에는 진행 막대만 고친다(줄을 새로 그리지 않는다).
+  function drawAttach(roomId) {
+    if (box.room !== roomId || !box.att) return;
+    const room = roomOf(roomId);
+    const list = S.attach.get(roomId) || [];
+    if (!room || !list.length) {
+      fill(box.att, null);
+      if (room) updateTo(room);
+      return;
+    }
+    const chips = list.map((a) => {
+      // 이 기기에 있는 그림을 바로 보여 준다. 브라우저가 열지 못하는 그림이면 그림 모양의 표시가 남는다.
+      let lead = h("span", { class: "fic" }, icon("file"));
+      if (a.thumb) {
+        const img = h("img", { alt: "" });
+        lead = h("span", { class: "thumb sm" }, icon("image"), img);
+        img.addEventListener("load", () => img.parentNode.classList.add("ok"));
+        img.src = a.thumb;
+      }
+      const drop = iconBtn("x", `${a.name} 빼기`, () => removeAttach(roomId, a));
+      const name = h("span", { class: "fname", text: a.name });
+      if (a.status === "fail") return h("div", { class: "att fail" }, lead, h("span", { class: "fbody" }, name, h("span", { class: "fmeta", text: a.error })), h("button", { class: "small", type: "button", text: "다시", onclick: () => (upload(roomId, a), drawAttach(roomId)) }), drop);
+      a.bar = a.status === "up" ? h("progress", { max: 1, value: a.progress, "aria-label": `${a.name} 올리는 중` }) : null;
+      return h("div", { class: "att" }, lead, h("span", { class: "fbody" }, name, a.bar || h("span", { class: "fmeta", text: `${sizeText(a.size)} · 올라감` })), drop);
+    });
+    const on = membersOn(roomId);
+    const keep = S.storage ? S.storage.keep_days : 30;
+    const who = S.grade.get(roomId) === "summary" ? "'요약만' 등급: 이 메시지를 받는 비서만 볼 수 있다" : `보내면 이 방의 비서 ${on.length}명이 볼 수 있다`;
+    fill(box.att, h("div", { class: "attbar" }, chips), h("div", { class: "attnote", text: `${who} · ${keep}일 뒤 자동으로 지워진다` }));
+    updateTo(room); // 글 없이 파일만 붙였으면 받는 사람 줄이 달라진다
+    if (stick) $("chatList").scrollTop = $("chatList").scrollHeight;
+  }
+
+  // ---------- 채팅: 보내기 ----------
+
+  // 허브가 받는 지시의 길이. 넘는 글은 허브가 말없이 잘라 받으므로 보내기 전에 막는다.
+  const TEXT_MAX = 4000;
+  // 전송마다 붙이는 번호. 응답을 받지 못해 같은 글을 다시 보낼 때는 같은 번호를 쓴다(허브가 한 번만 만든다).
+  const newId = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`);
+  const unsure = new Map(); // 방 → { text, cid, mark, files }. 보냈는데 응답을 받지 못한 글. mark는 글·받는 사람·선택·붙인 파일을 묶은 값
+  // 응답을 받지 못한 전송이 실제로는 올라가 있었는지 본다. 올라가 있으면 되돌려 둔 글을 치운다(같은 지시를 두 번 보내지 않게).
+  function settleUnsure() {
+    for (const [roomId, u] of unsure) {
+      const sent = u.files || [];
+      // 글이 있는 전송은 업무로만 알아본다. 파일만 보낸 전송은 방에 올라온 파일로 알아본다.
+      // (글과 함께 보낸 전송을 파일로 알아보면, 앞서 파일만 올라간 경우에 아직 안 나간 글을 지우게 된다.)
+      const up = u.text ? S.tasks.some((t) => t.client_id === u.cid) : sent.length > 0 && sent.every((id) => S.files.some((f) => f.id === id));
+      if (!up) continue;
+      unsure.delete(roomId);
+      if (sent.length) dropAttached(roomId, sent); // 되돌려 둔 파일도 이미 올라가 있다
+      const kText = `text:${roomId}`;
+      if (String(draft(kText)).trim() !== u.text) {
+        toast("앞서 보낸 메시지는 대화에 올라가 있다. 글 칸의 글은 그대로 두었다");
+        continue;
+      }
+      for (const m of [S.urgent, S.grade, S.replyTo, S.picked]) m.delete(roomId);
+      if (voice.rec && voice.room === roomId) voice.base = ""; // 듣는 중이면 다음 말이 지운 글 위에 얹히지 않게 한다
+      const room = roomOf(roomId);
+      if (room) setText(room, "");
+      else S.drafts.delete(kText);
+      toast("앞서 보낸 메시지는 대화에 올라가 있다. 글 칸을 비웠다");
+    }
+  }
+
+  let sending = false;
+  async function send(room) {
+    disarm(); // 직접 눌렀든 3초가 지났든, 세던 것은 여기서 끝난다
+    if (sending) return toast("앞 메시지를 보내는 중이다");
+    const kText = `text:${room.id}`;
+    const text = String(draft(kText)).trim();
+    const atts = S.attach.get(room.id) || [];
+    if (atts.some((a) => a.status === "up")) return toast("파일을 올리는 중이다. 다 올라간 뒤에 보낸다", true);
+    if (atts.some((a) => a.status === "fail")) return toast("올리지 못한 파일이 있다. 다시 올리거나 뺀 뒤에 보낸다", true);
+    const files = atts.map((a) => a.id);
+    if (!text && !files.length) return toast("메시지를 적는다", true);
+    if (text.length > TEXT_MAX) return toast(`글이 ${TEXT_MAX.toLocaleString("ko-KR")}자를 넘는다(지금 ${text.length.toLocaleString("ko-KR")}자). 줄이거나 나눠 보낸다`, true);
+    if (voice.rec) stopVoice(true);
+    const to = resolveTo(room, text);
+    const body = { room: room.id, body: text, urgent: !!S.urgent.get(room.id), grade: S.grade.get(room.id) || "free" };
+    if (files.length) body.files = files;
+    // 미리 보여 준 받는 사람을 그대로 보낸다. 화면에 보인 사람과 실제로 받는 사람이 같아야 한다.
+    // 글 없이 파일만 보낼 때는 받는 사람을 정하지 않는다. 업무를 만들지 않고 방에 올려 두며, 이 방의 비서는 파일함에서 본다.
+    if (!text) {
+      if (body.grade === "summary") return toast("'요약만' 등급에서는 글과 함께 보낸다(받는 비서가 정해져야 한다)", true);
+    } else if (S.picked.get(room.id) === "all") body.to = "all";
+    else if (to.ids.length) body.to = to.ids;
+    else return toast(`받는 사람이 없다(${to.why}). 받는 사람을 고른다`, true);
+    if (text && S.replyTo.get(room.id)) body.reply_to = S.replyTo.get(room.id);
+    // 글, 받는 사람, 선택, 붙인 파일이 모두 같을 때만 앞 전송의 번호를 다시 쓴다. 하나라도 바꿨으면 새 지시다(허브가 앞의 것을 돌려주지 않게).
+    const mark = JSON.stringify([text, body.to || null, body.urgent, body.grade, body.reply_to || null, files]);
+    const again = unsure.get(room.id);
+    const cid = again && again.mark === mark ? again.cid : newId();
+    body.client_id = cid;
+    // 보내는 즉시 글 칸을 비운다. 응답을 기다리는 동안 친 글은 다음 메시지로 남는다.
+    const maps = [S.urgent, S.grade, S.replyTo, S.picked];
+    const kept = maps.map((m) => m.get(room.id));
+    const ta = textBox(room);
+    // 한글을 조합하는 중에 보냈으면 조합을 끝낸 뒤 비운다. 그대로 비우면 마지막 글자가 빈 칸에 다시 나타난다.
+    const composing = S.composing && ta && document.activeElement === ta;
+    if (composing) ta.blur();
+    setText(room, "");
+    if (composing) ta.focus({ preventScroll: true });
+    for (const m of maps) m.delete(room.id);
+    S.attach.delete(room.id); // 붙여 둔 파일도 함께 떠난다. 보내지 못하면 아래에서 되돌린다
+    S.plus = false;
+    let r;
+    let failed = null;
+    sending = true;
+    try {
+      renderComposer(room, true);
+      try {
+        r = await post("task", body);
+      } catch (e) {
+        if (e.code !== "daily_cap" || !confirm(`${e.message}\n그래도 보낼까?`)) throw e;
+        r = await post("task", { ...body, force: true });
+      }
+    } catch (e) {
+      failed = e;
+    } finally {
+      sending = false;
+    }
+    if (failed) {
+      // 보내지 못했다. 글과 선택을 되돌린다. 그사이 새로 친 글은 뒤에 붙인다.
+      const e = failed;
+      if (voice.rec) stopVoice(true); // 듣는 중이었으면 끈다. 되돌린 글을 다음 말이 덮지 않게
+      const typed = String(draft(kText));
+      maps.forEach((m, i) => (kept[i] === undefined ? m.delete(room.id) : m.set(room.id, kept[i])));
+      // 붙였던 파일도 되돌린다. 허브가 파일을 찾지 못했다고 하면 다시 올릴 수 있게 표시한다.
+      if (e.code === "unknown_file" || e.code === "not_uploaded") for (const a of atts) Object.assign(a, { status: "fail", id: null, error: "다시 올린다" });
+      // 붙였던 파일 가운데 이미 대화에 올라간 것이 있다(앞서 응답을 받지 못한 전송이 실제로는 올라갔다). 그 파일만 걷고 글은 남긴다.
+      let keep = atts;
+      if (e.code === "file_used") {
+        const prev = unsure.get(room.id); // 응답을 받지 못한 앞 전송
+        unsure.delete(room.id); // 앞 전송이 올라간 것은 허브의 답으로 알았다. 아래에서 직접 정리한다
+        // 어느 파일이 올라갔는지 아직 모른다. 붙인 줄에서 빼더라도 허브에서 지우지 않게 표시해 둔다(대화에 올라간 파일을 지우면 되돌릴 수 없다).
+        for (const a of atts) a.used = true;
+        const stamp = S.stamp;
+        await refresh(true).catch(() => {});
+        const read = S.stamp !== stamp; // 대화를 새로 읽었는가
+        keep = atts.filter((a) => !S.files.some((f) => f.id === a.id));
+        for (const a of atts) if (!keep.includes(a) && a.thumb) URL.revokeObjectURL(a.thumb);
+        const gone = atts.length - keep.length;
+        // 앞 전송이 글과 함께 올라가 있으면 그것부터 알린다(글을 고쳐 다시 보내다 같은 지시가 두 번 나가지 않게).
+        if (prev && prev.text && S.tasks.some((t) => t.client_id === prev.cid)) e.message = "앞서 보낸 메시지는 파일과 함께 이미 대화에 올라가 있다. 글 칸의 글은 그대로 두었다. 더 시킬 것이 있을 때만 다시 보낸다";
+        else if (gone) e.message = `이미 대화에 올라간 파일 ${gone}개를 붙인 줄에서 뺐다. 글은 그대로 두었다. 다시 보낸다`;
+        else if (!read) e.message = "이미 대화에 올라간 파일이 섞여 있다. 대화를 새로 읽지 못해 어느 파일인지 모른다. 연결을 확인한 뒤 다시 보낸다";
+        // 새로 읽지 못했으면 앞 전송을 다시 기억해 둔다. 연결된 뒤의 조회나 다음 전송이 "앞 메시지는 이미 올라갔다"를 알린다.
+        if (!read && prev) unsure.set(room.id, prev);
+      }
+      if (keep.length) S.attach.set(room.id, [...keep, ...(S.attach.get(room.id) || [])]);
+      const now = roomOf(room.id) || room;
+      // 글은 항상 이 방의 글 칸에 되돌린다(setText는 입력란이 이 방 것일 때만 화면을 고친다. 방 목록에 나갔다 돌아와도 글이 보인다).
+      // 그사이 다른 방으로 옮겼으면 그 방의 입력란은 다시 그리지 않는다.
+      const here = S.tab === "chat" && S.room === room.id;
+      const since = e.code === "file_used" ? String(draft(kText)) : typed; // 대화를 다시 읽는 사이에 친 글도 놓치지 않는다
+      const back = text && since.trim() ? `${text}\n${since}` : text || since;
+      setText(now, back);
+      if (here) renderComposer(now, true);
+      if (e.net) {
+        // 응답을 받지 못했다. 허브에는 올라갔을 수 있다. 같은 글을 다시 보내면 같은 번호로 보내고(허브가 한 번만 만든다), 올라간 것이 보이면 글 칸을 비운다.
+        unsure.set(room.id, { text, cid, mark, files });
+        settleUnsure(); // 보내는 사이의 조회가 이미 읽어 왔을 수 있다
+        if (unsure.has(room.id)) {
+          toast(`${here ? "" : `${now.name}: `}보냈는지 확인하지 못했다. 연결되면 대화에 올라갔는지 본다`, true);
+          refresh(true).catch(() => {});
+        }
+      } else toast(`${here ? "" : `${now.name}에 보내지 못했다. `}${e.message}`, true);
+      return;
+    }
+    unsure.delete(room.id);
+    for (const a of atts) if (a.thumb) URL.revokeObjectURL(a.thumb);
+    stick = true;
+    if (r.duplicate) toast("앞서 보낸 것이 이미 올라가 있어 새로 만들지 않았다");
+    else if (r.files_only) toast(`파일 ${files.length}개를 방에 올렸다. 이 방의 비서가 파일함에서 볼 수 있다`);
+    else if (r.skipped && r.skipped.length) toast(`${r.skipped.map(nameOf).join(", ")}: 이 방에서 꺼져 있어 빼고 보냈다`, true);
+    // 보내기는 끝났다. 새로 읽기나 다시 그리기가 실패해도 보낸 글을 되돌리지 않는다.
+    await refresh(true).catch(() => {});
+    render();
+  }
+
+  // 방 번호로 받는다. 대화 줄의 단추가 예전 방 상태(멈춤 여부)를 쥐고 있지 않게, 누를 때 지금 상태를 읽는다.
+  function startReply(roomId, taskId) {
+    const room = roomOf(roomId);
+    if (!room) return;
+    S.replyTo.set(room.id, taskId);
+    renderComposer(room, true);
+    const ta = textBox(room);
+    if (ta) ta.focus();
+  }
+
+  // 받는 사람은 글 칸 위의 '받는 사람' 줄에서 고른다(메뉴에 따로 두지 않는다).
+  function plusGrid(room) {
+    // 켜고 끄는 단추(급함, 정보 등급, 답 읽기, 방 지침)는 눌린 상태를 화면 읽기 프로그램에도 알린다.
+    const item = (ic, label, onclick, { on, red, val, disabled } = {}) => h("button", { class: `${on ? "on" : ""} ${red ? "red" : ""}`.trim(), type: "button", disabled, "aria-pressed": on === undefined ? null : String(!!on), onclick }, h("span", { class: "circle" }, icon(ic)), h("span", { text: label }), val ? h("span", { class: "val", text: val }) : null);
+    const urgent = !!S.urgent.get(room.id);
+    const grade = S.grade.get(room.id) || "free";
+    const st = S.storage;
+    // 올릴 수 없는 기기에서도 단추는 눌린다. 누르면 까닭을 알려 준다.
+    const noUp = !st || !st.ready ? "준비 안 됨" : st.can_upload ? null : "이 기기 불가";
+    const kept = liveFiles(room.id).length;
     return h(
-      "section",
-      {},
-      h("h2", { text: "지시 보내기" }),
-      h("textarea", { placeholder: "예) 내일 오전 일정을 알려줘", value: draft(kText), ...bind(kText) }),
-      h(
-        "div",
-        { class: "row stack" },
-        h("select", { class: "grow", ...bind(kTo), onchange: (e) => (S.drafts.set(kTo, e.target.value), S.ui++, render()) }, h("option", { value: "auto", text: "담당 자동 (영역으로)", selected: to === "auto" }), on.map((id) => h("option", { value: id, text: nameOf(id), selected: to === id }))),
-        to === "auto" ? h("select", { class: "grow", ...bind(kArea), onchange: (e) => S.drafts.set(kArea, e.target.value) }, rnr.map((r) => h("option", { value: r.id, text: `${r.label} → ${nameOf(r.primary)}`, selected: draft(kArea, rnr[0]?.id) === r.id }))) : null,
-      ),
-      h(
-        "div",
-        { class: "row" },
-        h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!draft(kUrgent, false), ...bind(kUrgent), onchange: (e) => S.drafts.set(kUrgent, e.target.checked) }), "급함"),
-        h("select", { class: "grow", ...bind(kGrade), onchange: (e) => S.drafts.set(kGrade, e.target.value) }, [["free", "등급: 자유"], ["redacted", "등급: 가명본"], ["summary", "등급: 요약만"]].map(([v, t]) => h("option", { value: v, text: t, selected: draft(kGrade, "free") === v }))),
-        h("button", { class: "primary", text: "보내기", onclick: () => send(false) }),
-      ),
-      h("p", { class: "hint", text: "비밀번호, 인증번호, 카드번호는 적지 않는다. 그런 값은 그 비서의 앱에서 직접 넣는다." }),
+      "div",
+      { class: "plusgrid" },
+      item("image", "사진", () => pickFiles(room, true), { val: noUp }),
+      item("clip", "파일", () => pickFiles(room, false), { val: noUp }),
+      item("folder", "파일함", () => openSheet({ type: "files", room: room.id }), { val: kept ? `${kept}개` : null }),
+      item("spark", "스킬", () => openSheet({ type: "skills", room: room.id })),
+      item("bolt", "급함", () => (S.urgent.set(room.id, !urgent), renderComposer(room, true)), { on: urgent }),
+      item("lock", "정보 등급", () => openSheet({ type: "grade", room: room.id }), { on: grade !== "free", val: GRADE_NAME[grade] }),
+      item("speaker", "답 읽기", () => toggleSpeak(room), { on: PREF.speak, val: PREF.speak ? "켬" : "끔" }),
+      item("invite", "참가자·초대", () => openSheet({ type: "members", room: room.id })),
+      item("pin", "방 지침", () => openSheet({ type: "guide", room: room.id }), { on: !!room.guide }),
+      item("star", "기본 담당", () => openSheet({ type: "lead", room: room.id }), { val: room.lead ? nameOf(room.lead) : "없음" }),
+      item("pause", "방 멈춤", () => confirm(`${room.name}을(를) 멈출까? 다시 열 때까지 지시도 결과도 올라가지 않는다.`) && act(() => post("room", { id: room.id, paused: true }), "방을 멈췄다"), { disabled: !isFull() }),
+      item("stop", "전체 정지", () => confirm("모든 에이전트를 멈출까? 정지를 푸는 것은 폰이나 집 PC에서만 된다.") && act(() => post("halt", { on: true }), "전체 정지를 걸었다"), { red: true }),
     );
   }
 
-  function viewRoom() {
-    const rooms = S.data.rooms;
-    const room = roomOf(S.room) || rooms[0];
-    const chips = h("div", { class: "chips" }, rooms.map((r) => h("button", { class: `chip ${r.id === room.id ? "on" : ""}`, text: r.name + (r.paused ? " (멈춤)" : ""), onclick: () => ((S.room = r.id), localStorage.setItem("office.room", r.id), S.ui++, render()) })));
-    const loose = S.asks.filter((a) => a.room === room.id && !a.task_id);
-    const items = [...S.tasks.filter((t) => t.room === room.id).map((t) => ({ at: t.created_at, el: () => taskCard(t) })), ...loose.map((a) => ({ at: a.created_at, el: () => h("div", { class: "card" }, askBox(a)) }))].sort((a, b) => (a.at < b.at ? 1 : -1));
-    return [chips, composer(room), items.length ? items.map((i) => i.el()) : h("div", { class: "empty", text: "아직 이 방에 올라온 것이 없다." })];
+  // ---------- 채팅: 입력란 ----------
+
+  // 좁은 화면에서는 안내 글이 두 줄로 넘치지 않게 짧게 쓴다.
+  // 두 칸 배치에서는 화면이 아니라 대화 칸의 폭으로 본다.
+  const narrow = () => ($("chat").clientWidth || innerWidth) < 620;
+  const placeholder = (listening) => (narrow() ? (listening ? "듣는 중…" : "메시지를 적는다") : listening ? (PREF.autosend ? "듣는 중… 말이 끝나고 3초 뒤에 보낸다" : "듣는 중… 말하면 여기에 적힌다") : "메시지를 적는다. 이름을 부르면 그 에이전트에게 간다");
+  // 글 칸과 단추 줄을 만든다. 단추는 방 번호만 쥐고, 누를 때 그 방의 지금 상태를 다시 읽는다.
+  function buildComposer(id) {
+    const kText = `text:${id}`;
+    const on = (fn) => () => {
+      const room = roomOf(id);
+      if (room) fn(room);
+    };
+    const hold = (e) => e.preventDefault(); // 단추를 눌러도 글 칸의 커서와 자판이 그대로 있게 한다
+    const ta = h("textarea", {
+      rows: 1,
+      placeholder: placeholder(false),
+      value: draft(kText),
+      key: kText,
+      "aria-label": "메시지",
+      oninput: (e) => {
+        if (voice.rec) stopVoice(true); // 손으로 고치기 시작하면 듣기를 멈춘다(말과 글이 섞이지 않게)
+        disarm(); // 세던 보내기도 멈춘다. 고친 글은 직접 보낸다
+        S.drafts.set(kText, e.target.value);
+        grow(e.target);
+        on(updateTo)();
+      },
+      onkeydown: (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing && FINE.matches) {
+          e.preventDefault();
+          on(send)();
+        }
+      },
+    });
+    const btn = (cls, label, ic, onclick) => h("button", { class: `icon ${cls}`, type: "button", title: label, "aria-label": label, onpointerdown: hold, onmousedown: hold, onclick }, icon(ic));
+    const plus = btn("plus", "메뉴", "plus", on((room) => ((S.plus = !S.plus), renderComposer(room, true))));
+    const mic = speechOf() ? btn("mic", "음성 입력", "mic", on((room) => (voice.want ? stopVoice(false) : startVoice(room)))) : null;
+    const reply = h("div", {});
+    const menu = h("div", {});
+    const att = h("div", {});
+    const bar = h("div", {});
+    // 파일 고르는 칸은 보이지 않게 두고, 메뉴의 '사진'과 '파일'이 대신 눌러 준다.
+    const pick = h("input", {
+      type: "file",
+      multiple: true,
+      hidden: true,
+      tabIndex: -1,
+      "aria-hidden": "true",
+      onchange: (e) => {
+        const files = [...e.target.files];
+        e.target.value = ""; // 같은 파일을 다시 골라도 알아차리게 비운다
+        on((room) => addFiles(room, files))();
+      },
+    });
+    const sendBtn = btn("send", "보내기", "send", on(send));
+    Object.assign(box, { room: id, ta, reply, plus, mic, menu, att, bar, pick, send: sendBtn });
+    fill($("composer"), reply, att, h("div", { class: "torow", id: "toRow" }), bar, h("div", { class: "inrow" }, plus, ta, mic, sendBtn), menu, pick);
+  }
+
+  let composerSig = "";
+  function renderComposer(room, force) {
+    const on = membersOn(room.id);
+    const replyTask = S.tasks.find((t) => t.id === S.replyTo.get(room.id)) || null;
+    if (!replyTask) S.replyTo.delete(room.id);
+    const mode = room.paused ? "paused" : on.length ? "write" : "empty";
+    const sig = JSON.stringify([room.id, mode, on, room.lead, !!room.guide, replyTask?.id, S.picked.get(room.id), S.plus, S.urgent.get(room.id), S.grade.get(room.id), isFull(), PREF.speak, PREF.autosend, S.storage && [S.storage.ready, S.storage.can_upload], liveFiles(room.id).length]);
+    if (!force && sig === composerSig) return;
+    composerSig = sig;
+    const root = $("composer");
+    if (mode !== "write") {
+      if (voice.rec) stopVoice(true);
+      disarm();
+      Object.assign(box, BOX_EMPTY);
+      if (mode === "paused") return root.replaceChildren(h("div", { class: "notice", text: "멈춘 방이다. 다시 열면 메시지를 보낼 수 있다." }));
+      return root.replaceChildren(h("div", { class: "notice" }, "이 방에는 켜진 에이전트가 없다. ", isFull() ? h("button", { class: "small primary", text: "참가자 켜기", onclick: () => openSheet({ type: "members", room: room.id }) }) : "폰이나 집 PC에서 참가자를 켠다."));
+    }
+    if (!textBox(room)) buildComposer(room.id);
+    fill(box.reply, replyTask ? h("div", { class: "replybar" }, icon("reply", "sm"), h("span", { class: "text", text: `${nameOf(replyTask.assignee)}에게 답장 · ${one(replyTask.result?.summary || replyTask.title)}` }), iconBtn("x", "답장 취소", () => (S.replyTo.delete(room.id), renderComposer(roomOf(room.id) || room, true)))) : null);
+    box.plus.classList.toggle("on", S.plus);
+    box.plus.setAttribute("aria-expanded", String(S.plus));
+    fill(box.menu, S.plus ? [plusGrid(room), h("p", { class: "hint center", text: "비밀번호, 인증번호, 카드번호는 적지도, 말하지도, 파일로 올리지도 않는다." })] : null);
+    drawAttach(room.id);
+    drawBar();
+    micState();
+    grow(box.ta);
+    updateTo(room);
+    if (stick) $("chatList").scrollTop = $("chatList").scrollHeight;
+  }
+
+  function renderChat(room, force) {
+    renderHead(room);
+    renderList(room);
+    readAloud(room);
+    renderWork(room);
+    renderComposer(room, force);
+  }
+
+  // ---------- 방 목록 ----------
+
+  const connLine = () => h("div", { class: "conn" }, h("span", { class: `dot ${S.data ? (S.online ? "ok" : "bad") : ""}` }), h("span", { class: "text", text: S.data ? (S.online ? `${S.data.me.name}${S.data.me.role === "full" ? "" : " · 제한"}` : "허브에 닿지 않는다") : S.token ? "연결 중" : "연결 안 됨" }));
+
+  let roomsSig = "";
+  function renderRooms() {
+    const rooms = visibleRooms().map((r) => {
+      const items = tlOf(r.id);
+      const last = items[items.length - 1];
+      return { r, last, text: last ? preview(last) : "아직 대화가 없다", time: last ? listTime(last.ms) : "", n: unread(r.id), on: membersOn(r.id).length };
+    });
+    const sig = JSON.stringify([S.room, S.online, S.data.me, rooms.map((x) => [x.r.id, x.r.name, x.r.paused, x.r.members, x.text, x.time, x.n, x.on])]);
+    if (sig === roomsSig) return;
+    roomsSig = sig;
+    const rows = rooms.map((x) =>
+      h(
+        "button",
+        { class: `room ${S.room === x.r.id ? "on" : ""}`.trim(), type: "button", onclick: () => openRoom(x.r.id) },
+        roomAvatar(x.r),
+        h("span", { class: "mid" }, h("span", { class: "top" }, h("span", { class: "name", text: x.r.name }), h("span", { class: "count", text: x.on }), x.r.paused ? h("span", { class: "tag bad", text: "멈춤" }) : null), h("span", { class: "last", text: x.text })),
+        h("span", { class: "side" }, h("span", { class: "when", text: x.time }), x.n ? h("span", { class: "badge", text: x.n > 99 ? "99+" : x.n }) : null),
+      ),
+    );
+    $("rooms").replaceChildren(h("div", { class: "pane-head" }, h("h1", { text: "채팅" }), connLine()), h("div", { class: "roomlist" }, rows.length ? rows : h("div", { class: "empty", text: "보이는 방이 없다. 관제에서 방을 보이게 한다." })));
+  }
+
+  function openRoom(id) {
+    if (S.room === id && !$("chat").hidden) return;
+    S.room = id;
+    localStorage.setItem("office.room", id);
+    stick = true;
+    // 기록에 적힌 방을 지금 방과 맞춘다. 넓은 화면에서는 기록을 새로 쌓지 않지만, 좁은 화면에서 남긴 기록이 있으면 고쳐 둔다(다시 좁혔을 때 다른 방으로 바뀌지 않게).
+    if (history.state && history.state.room) history.replaceState({ room: id }, "");
+    else if (!WIDE.matches) history.pushState({ room: id }, "");
+    render(true);
+  }
+  let leaving = 0; // 뒤로 가기를 부른 시각. 처리되기 전에 한 번 더 눌러도 두 번 가지 않는다
+  function closeRoom() {
+    if (!WIDE.matches && history.state && history.state.room) {
+      if (Date.now() - leaving < 600) return;
+      leaving = Date.now();
+      return history.back();
+    }
+    S.room = null;
+    render(true);
+  }
+
+  // ---------- 아래에서 올라오는 창 ----------
+
+  const opt = (onNow, main, desc, onclick, lead) => h("button", { class: `opt ${onNow ? "on" : ""}`.trim(), type: "button", onclick }, lead || null, h("span", { class: "grow" }, h("span", { class: "who", text: main }), desc ? h("span", { class: "desc", text: desc }) : null), h("span", { class: "mark" }, onNow ? icon("check") : null));
+
+  function setMember(room, a, enabled) {
+    // 초대하면 이 방에 올라와 있는 파일도 함께 보인다('요약만' 등급으로 보낸 파일은 받은 비서만 본다).
+    const open = liveFiles(room.id).filter((f) => !f.sealed).length;
+    if (enabled && isGuestOf(room, a) && !confirm(`${a.name} 초대 → ${room.name}\n\n초대된 뒤에 이 방에서 오가는 대화를 ${a.name} 쪽에서 읽을 수 있게 된다.${open ? `\n이 방에 올라와 있는 파일 ${open}개도 볼 수 있게 된다(초대 전에 올린 것 포함).` : ""}\n초대할까?`)) return;
+    act(() => post("member", { room: room.id, agent: a.id, enabled }), `${room.name} · ${a.name}: ${enabled ? "들어왔다" : "나갔다"}`);
+  }
+
+  const SHEETS = {
+    to(room) {
+      const on = membersOn(room.id);
+      const picked = S.picked.get(room.id);
+      const list = Array.isArray(picked) ? picked.filter((id) => on.includes(id)) : [];
+      const set = (v) => {
+        if (v === null || (Array.isArray(v) && !v.length)) S.picked.delete(room.id);
+        else S.picked.set(room.id, v);
+        renderSheet();
+        renderComposer(room, true);
+      };
+      return [
+        "받는 사람",
+        [
+          opt(picked !== "all" && !list.length, "자동", `글에서 이름을 부르면 그 에이전트에게, 부르지 않으면 기본 담당(${room.lead ? nameOf(room.lead) : "없음"})에게 간다`, () => set(null)),
+          opt(picked === "all", "모두에게", `켜진 참가자 ${on.length}명이 각자 답한다`, () => set("all")),
+          h("div", { class: "divider", text: "직접 고르기" }),
+          on.map((id) => opt(list.includes(id), nameOf(id), stateLine(agentOf(id)), () => set(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]), avatarDot(id))),
+          h("div", { class: "row" }, h("button", { class: "primary grow", text: "확인", onclick: closeSheet })),
+        ],
+      ];
+    },
+    members(room) {
+      const row = (a) => {
+        const on = !!room.members.find((m) => m.agent === a.id)?.enabled;
+        const guest = isGuestOf(room, a);
+        return h(
+          "div",
+          { class: "taskrow" },
+          avatarDot(a.id),
+          h("div", { class: "grow" }, h("div", {}, h("span", { class: "who", text: a.name }), " ", guest && on ? h("span", { class: "tag sun", text: "손님" }) : null, room.lead === a.id ? h("span", { class: "tag sun", text: "기본 담당" }) : null), h("div", { class: "desc hint", text: stateLine(a) })),
+          h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", disabled: !isFull(), text: on ? "참가 중" : guest ? "초대" : "켜기", onclick: () => setMember(room, a, !on) }),
+        );
+      };
+      const home = S.data.agents.filter((a) => !isGuestOf(room, a));
+      const guests = S.data.agents.filter((a) => isGuestOf(room, a));
+      return [
+        "참가자와 초대",
+        [
+          isFull() ? null : hint("이 기기는 제한 기기다. 참가자는 볼 수만 있다."),
+          h("div", { class: "divider", text: "이 방의 팀" }),
+          home.map(row),
+          h("div", { class: "divider", text: "다른 팀에서 초대" }),
+          guests.length ? guests.map(row) : hint("초대할 수 있는 다른 팀의 에이전트가 없다."),
+          hint("초대된 에이전트는 초대된 뒤에 이 방에서 오간 대화를 읽을 수 있다. 이 방에 올라와 있는 파일은 초대 전에 올린 것도 볼 수 있다. 내보내면 그때부터 읽지 못한다."),
+        ],
+      ];
+    },
+    guide(room) {
+      const key = `guide:${room.id}`;
+      const val = String(draft(key, room.guide || ""));
+      const counter = h("div", { class: "counter", text: `${val.length} / 2000` });
+      const ta = h("textarea", {
+        rows: 8,
+        maxLength: 2000,
+        disabled: !isFull(),
+        placeholder: "예) 예약과 결제는 피클, 조사는 뮤즈가 맡는다.\n결제나 발송처럼 되돌릴 수 없는 일은 반드시 먼저 승인을 받는다.",
+        value: val,
+        key,
+        oninput: (e) => {
+          S.drafts.set(key, e.target.value);
+          counter.textContent = `${e.target.value.length} / 2000`;
+        },
+      });
+      const save = () => act(() => post("room", { id: room.id, guide: String(draft(key, room.guide || "")) }), "방 지침을 저장했다").then((r) => r && (S.drafts.delete(key), closeSheet()));
+      return [
+        "방 지침",
+        [
+          hint("이 방의 역할 분담과 규칙을 적는다. 에이전트가 이 방의 업무를 가져갈 때마다 함께 전달된다."),
+          ta,
+          counter,
+          room.guide_at ? hint(`마지막 수정 ${when(room.guide_at)}`) : null,
+          isFull() ? h("div", { class: "row" }, h("button", { class: "primary grow", text: "저장", onclick: save }), h("button", { text: "닫기", onclick: closeSheet })) : hint("고치는 것은 폰이나 집 PC에서 한다."),
+        ],
+      ];
+    },
+    lead(room) {
+      const list = [...new Set([...membersOn(room.id), room.lead].filter(Boolean))];
+      const pick = (id) => (isFull() ? act(() => post("room", { id: room.id, lead: id }), id ? `기본 담당: ${nameOf(id)}` : "기본 담당을 비웠다").then((r) => r && closeSheet()) : toast("바꾸는 것은 폰이나 집 PC에서 한다", true));
+      return ["기본 담당", [hint("이름을 부르지 않은 메시지를 받는 에이전트다."), list.map((id) => opt(room.lead === id, nameOf(id), stateLine(agentOf(id)), () => pick(id), avatarDot(id))), opt(!room.lead, "없음", "보낼 때마다 받는 사람을 고른다", () => pick(null))]];
+    },
+    grade(room) {
+      const now = S.grade.get(room.id) || "free";
+      const set = (g) => {
+        if (g === "free") S.grade.delete(room.id);
+        else S.grade.set(room.id, g);
+        closeSheet();
+        renderComposer(room, true);
+      };
+      return [
+        "정보 등급",
+        [
+          hint("다음에 보내는 메시지 하나에 적용된다."),
+          opt(now === "free", "자유", "결과를 그대로 올린다", () => set("free")),
+          opt(now === "redacted", "가명본", "이름을 가린 내용으로 주고받는다", () => set("redacted")),
+          opt(now === "summary", "요약만", "결과는 요약만 올리고, 다른 에이전트에게는 내용을 보여 주지 않는다", () => set("summary")),
+        ],
+      ];
+    },
+    msg(room, s) {
+      const tasks = s.ids.map((id) => S.tasks.find((t) => t.id === id)).filter(Boolean);
+      if (!tasks.length) return ["보낸 메시지", [hint("오래된 메시지라 목록에서 내려갔다.")]];
+      const first = tasks[0];
+      const peer = first.source === "peer";
+      const rows = tasks.map((t) => {
+        const [label, tone] = stateOf(t);
+        const active = t.status === "queued" || t.status === "claimed";
+        const times = [`#${t.id}`, `보냄 ${when(t.created_at)}`, t.claimed_at ? `${span(t.claimed_after_sec)} 뒤 가져감` : null, t.status === "done" ? `${span(t.done_after_sec)} 뒤 완료` : null].filter(Boolean).join(" · ");
+        return h(
+          "div",
+          { class: "taskrow" },
+          avatar(t.assignee, "sm"),
+          h("div", { class: "grow" }, h("div", {}, h("span", { class: "who", text: nameOf(t.assignee) }), " ", h("span", { class: `tag ${TONE[tone] || ""}`.trim(), text: label })), h("div", { class: "desc hint", text: times })),
+          active ? h("button", { class: "small danger", text: "취소", onclick: () => confirm(`#${t.id} ${peer ? "부탁을" : "업무를"} 취소할까? 이 안에서 나간 동료 부탁도 함께 닫힌다.`) && act(() => post("cancel", { task_id: t.id }), cancelSaid) }) : null,
+          active ? reassignRow(t) : null,
+        );
+      });
+      if (peer) return ["동료 부탁", [hint(`${nameOf(first.created_by)} → ${nameOf(first.assignee)}. 내가 시킨 업무 안에서 에이전트끼리 주고받은 부탁이다.`), h("p", { class: "pre", text: first.body || first.title }), rows]];
+      return ["보낸 메시지", [h("p", { class: "pre", text: first.body || first.title }), rows, h("div", { class: "row" }, h("button", { class: "primary grow", text: "이 메시지에 이어서 보내기", onclick: () => (closeSheet(), startReply(room.id, first.id)) }))]];
+    },
+    // 파일함: 이 방에 올린 파일. 지워진 파일은 이름만 남는다.
+    files(room) {
+      const st = S.storage;
+      const list = S.files.filter((f) => f.room === room.id).sort((a, b) => ms(b.created_at) - ms(a.created_at) || b.id - a.id);
+      const row = (f) => {
+        const gone = fileGone(f);
+        return h(
+          "div",
+          { class: `filerow ${gone ? "gone" : ""}`.trim() },
+          !gone && f.image ? thumbOf(f, "sm") : h("span", { class: "fic" }, icon(f.image ? "image" : "file")),
+          h("div", { class: "grow" }, h("span", { class: "fname", text: f.name }), h("p", { class: "hint", text: gone ? GONE[f.gone] || "지워진 파일" : `${sizeText(f.size)} · ${when(f.created_at)} · ${leftText(f)}${f.sealed ? " · 받은 비서만" : ""}` })),
+          !gone && f.image ? iconBtn("image", `${f.name} 크게 보기`, () => openSheet({ type: "file", room: room.id, id: f.id })) : null,
+          gone ? null : iconBtn("download", `${f.name} 내려받기`, () => saveFile(f)),
+          gone || !isFull() ? null : iconBtn("trash", `${f.name} 지우기`, () => removeFile(f)),
+        );
+      };
+      return [
+        "파일함",
+        [
+          st ? h("div", { class: "meter" }, `저장 공간(모든 방) ${sizeText(st.used)} / ${sizeText(st.cap)}`, h("progress", { max: st.cap, value: st.used, "aria-label": "저장 공간 사용량" })) : null,
+          hint(`이 방에 올린 파일이다. 이 방의 참가 비서가 모두 볼 수 있고, 나중에 초대된 비서도 본다. 파일 하나에 ${st ? sizeText(st.max_file) : "20MB"}까지 올리며, 올린 지 ${st ? st.keep_days : 30}일이 지나면 자동으로 지워진다.`),
+          st && !st.can_upload ? hint(st.ready ? "이 기기(제한 기기)에서는 보기와 내려받기만 된다. 올리기는 폰이나 집 PC에서 한다." : "파일 저장소가 아직 준비되지 않았다. 지금은 파일을 올릴 수 없다.") : hint("올리려면 입력란의 + 단추에서 사진이나 파일을 고른다. 복사한 그림을 붙여 넣거나 파일을 대화 위로 끌어다 놓아도 된다."),
+          list.length ? list.map(row) : h("div", { class: "empty", text: "아직 올린 파일이 없다." }),
+          isFull() ? null : hint("지우는 것은 폰이나 집 PC에서 한다."),
+        ],
+      ];
+    },
+    // 그림 크게 보기.
+    file(room, s) {
+      const f = S.files.find((x) => x.id === s.id);
+      if (!f || fileGone(f)) return ["그림", [hint(f ? `${GONE[f.gone] || "지워진 파일"}이다.` : "오래되어 목록에서 내려간 파일이다.")]];
+      return [
+        f.name,
+        [
+          h("div", { class: "viewer" }, thumbOf(f, "full", true)),
+          hint(`${sizeText(f.size)} · ${when(f.created_at)}에 올림 · ${leftText(f)}${f.sealed ? " · 받은 비서만 본다" : ""}`),
+          h("div", { class: "row" }, h("button", { class: "primary grow", type: "button", text: "내려받기", onclick: () => saveFile(f) }), isFull() ? h("button", { class: "danger", type: "button", text: "지우기", onclick: () => removeFile(f) }) : null),
+        ],
+      ];
+    },
+    // 스킬·플러그인: 각 비서가 자기 앱에서 쓸 수 있다고 등록한 것. 고르면 지시 앞에 이름이 붙고, 실행은 그 비서의 앱에서 한다.
+    skills(room) {
+      const on = membersOn(room.id).map(agentOf).filter(Boolean);
+      const use = (a, sk) => {
+        if (voice.rec && voice.room === room.id) stopVoice(true); // 듣는 중이면 끈다. 다음 말이 방금 붙인 스킬 이름을 덮지 않게
+        const rest = String(draft(`text:${room.id}`)).replace(/^\[스킬: [^\]\n]*\]\s*/, "");
+        setText(room, `[스킬: ${sk.name}] ${rest}`);
+        S.picked.set(room.id, [a.id]);
+        closeSheet();
+        renderComposer(roomOf(room.id) || room, true);
+        const ta = textBox(room);
+        if (!ta) return;
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      };
+      const block = (a) => {
+        const list = a.skills || [];
+        const sub = list.length ? `${list.length}개 · ${a.skills_by === "owner" ? "내가 적음" : "비서가 등록"}${a.skills_at ? ` · ${when(a.skills_at)}` : ""}` : "등록된 스킬이 없다";
+        return [
+          h("div", { class: "skillhead" }, avatar(a.id, "sm"), h("div", { class: "grow" }, h("span", { class: "who", text: a.name }), h("p", { class: "hint", text: sub })), isFull() ? h("button", { class: "small", type: "button", text: list.length ? "고치기" : "직접 적기", onclick: () => openSheet({ type: "skilledit", room: room.id, agent: a.id }) }) : null),
+          list.map((sk) => h("button", { class: "skill", type: "button", onclick: () => use(a, sk) }, h("span", { class: "who", text: sk.name }), sk.description ? h("span", { class: "desc", text: sk.description }) : null)),
+        ];
+      };
+      return [
+        "스킬·플러그인",
+        [
+          hint("각 비서가 자기 앱에서 쓸 수 있다고 등록한 스킬과 플러그인이다. 고르면 지시 앞에 스킬 이름이 붙고, 받는 사람이 그 비서로 정해진다. 실행은 그 비서의 앱에서 한다."),
+          on.length ? on.map(block) : hint("이 방에 켜진 비서가 없다."),
+          hint("목록이 비어 있거나 낡았으면 그 비서의 앱에서 \"허브에 내 스킬 목록을 등록해 줘\"라고 시킨다. 비서가 스스로 등록하지 못하면 '직접 적기'로 적어 둔다."),
+        ],
+      ];
+    },
+    // 스킬 목록을 내가 적어 넣기. 방에서 열었으면 스킬 창으로 돌아가고, 관제에서 열었으면 닫는다.
+    skilledit(room, s) {
+      const a = agentOf(s.agent);
+      if (!a) return ["스킬 적기", [hint("없는 에이전트다.")]];
+      const key = `skills:${a.id}`;
+      const init = (a.skills || []).map((sk) => (sk.description ? `${sk.name} | ${sk.description}` : sk.name)).join("\n");
+      const done = () => {
+        S.drafts.delete(key);
+        if (s.room) openSheet({ type: "skills", room: s.room });
+        else closeSheet();
+      };
+      const save = () => {
+        const skills = String(draft(key, init))
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => {
+            const i = l.indexOf("|");
+            return i < 0 ? { name: l, description: "" } : { name: l.slice(0, i).trim(), description: l.slice(i + 1).trim() };
+          });
+        if (skills.length > 80) return toast(`스킬은 80개까지 적는다 (지금 ${skills.length}개)`, true);
+        const bad = skills.find((sk) => !sk.name || sk.name.length > 60 || /[[\]]/.test(sk.name) || sk.description.length > 120);
+        if (bad) return toast(`이 줄을 고친다: ${bad.name || "(이름 없음)"}\n이름은 60자, 설명은 120자까지이고 이름에 대괄호는 쓰지 않는다`, true);
+        act(() => post("agent", { id: a.id, skills }), `${a.name}의 스킬 목록을 저장했다`).then((r) => r && done());
+      };
+      return [
+        `${a.name}의 스킬`,
+        [
+          hint("한 줄에 하나씩 적는다. 이름 뒤에 | 를 넣고 설명을 붙일 수 있다. 저장하면 목록 전체가 이 내용으로 바뀐다."),
+          h("textarea", { rows: 9, value: draft(key, init), key, disabled: !isFull(), placeholder: "예)\n주간 보고서 | 지난주 일정과 메일을 모아 보고서 초안을 만든다\n영수증 정리", "aria-label": `${a.name}의 스킬 목록`, ...bind(key) }),
+          a.skills_by === "agent" ? hint("지금 목록은 비서가 스스로 등록한 것이다. 비서가 다시 등록하면 여기서 고친 내용은 덮인다.") : null,
+          isFull() ? h("div", { class: "row" }, h("button", { class: "primary grow", type: "button", text: "저장", onclick: save }), h("button", { type: "button", text: "닫기", onclick: done })) : hint("고치는 것은 폰이나 집 PC에서 한다."),
+        ],
+      ];
+    },
+  };
+
+  let sheetFrom = null; // 창을 열기 전에 초점이 있던 곳. 닫으면 그리로 돌아간다
+  function openSheet(s) {
+    const had = !!S.sheet;
+    disarm(); // 창을 열면 세던 보내기를 멈춘다. 글은 글 칸에 남는다
+    if (!had) sheetFrom = document.activeElement;
+    if (had && S.sheet.type !== s.type) leaveSheet(S.sheet);
+    S.sheet = s;
+    if (!had) history.pushState({ ...(history.state || {}), sheet: true }, "");
+    renderSheet();
+  }
+  // 창은 항상 여기로 닫는다. 화면과 뒤로 가기 기록을 함께 걷는다.
+  function closeSheet() {
+    if (!S.sheet) return;
+    leaveSheet(S.sheet);
+    S.sheet = null;
+    renderSheet();
+    if (history.state && history.state.sheet) history.back();
+  }
+  // 창을 떠날 때 치울 것. 스킬 적기 창에서 쓰다 만 글은 남기지 않는다(다음에 열면 그때의 목록에서 다시 시작한다).
+  function leaveSheet(s) {
+    if (s && s.type === "skilledit") S.drafts.delete(`skills:${s.agent}`);
+  }
+  function renderSheet() {
+    const root = $("sheet");
+    const s = S.sheet;
+    if (s && !(S.data && (s.free || roomOf(s.room)))) return closeSheet(); // 방이 사라졌거나 연결이 끊겼다. 방에 딸리지 않은 창(free)은 연결만 본다
+    if (!s) {
+      if (root.hidden) return;
+      root.hidden = true;
+      root.replaceChildren();
+      $("app").inert = false;
+      if (sheetFrom && sheetFrom.isConnected) sheetFrom.focus({ preventScroll: true });
+      sheetFrom = null;
+      return;
+    }
+    const [title, body] = SHEETS[s.type](roomOf(s.room), s);
+    const top = root.querySelector(".pbody")?.scrollTop || 0;
+    const panel = h("div", { class: "panel", role: "dialog", "aria-modal": "true", "aria-label": title, tabIndex: -1 }, h("div", { class: "phead" }, h("h2", { text: title }), iconBtn("x", "닫기", closeSheet)), h("div", { class: "pbody" }, body));
+    keepFocus(root, () => root.replaceChildren(h("button", { class: "shade", type: "button", "aria-label": "닫기", tabIndex: -1, onclick: closeSheet }), panel));
+    root.hidden = false;
+    // 창이 열린 동안 뒤 화면은 누르거나 초점을 줄 수 없다.
+    $("app").inert = true;
+    root.querySelector(".pbody").scrollTop = top;
+    if (!root.contains(document.activeElement)) panel.focus({ preventScroll: true });
   }
 
   // ---------- 탭: 확인 (내가 봐야 하는 것) ----------
@@ -410,13 +2262,14 @@
   function viewInbox() {
     const p = pending();
     const out = [];
+    const where = (roomId, taskId) => h("div", { class: "meta" }, h("span", { text: `${roomOf(roomId)?.name || roomId}${taskId ? ` · #${taskId}` : ""}` }));
     for (const r of p.paused) {
-      out.push(h("section", {}, h("h2", { text: `멈춘 방: ${r.name}` }), h("p", { class: "hint", text: "이 방에서는 지시도 결과도 올라가지 않는다. 방의 글을 확인한 뒤 다시 연다." }), isFull() ? h("button", { class: "primary", text: "방 다시 열기", onclick: () => act(() => post("room", { id: r.id, paused: false }), "방을 다시 열었다") }) : h("p", { class: "hint", text: "다시 여는 것은 폰이나 집 PC에서 한다." })));
+      out.push(h("section", {}, h("h2", { text: `멈춘 방: ${r.name}` }), hint("이 방에서는 지시도 결과도 올라가지 않는다. 방의 글을 확인한 뒤 다시 연다."), isFull() ? h("button", { class: "primary", text: "방 다시 열기", onclick: () => act(() => post("room", { id: r.id, paused: false }), "방을 다시 열었다") }) : hint("다시 여는 것은 폰이나 집 PC에서 한다.")));
     }
-    for (const a of p.asks) out.push(h("div", { class: "card" }, h("div", { class: "meta" }, h("span", { text: `방 ${roomOf(a.room)?.name || a.room}${a.task_id ? ` · 업무 #${a.task_id}` : ""}` })), askBox(a)));
-    for (const t of p.proposals) out.push(taskCard(t));
+    for (const a of p.asks) out.push(h("div", { class: "card" }, where(a.room, a.task_id), h("div", { class: "meta" }, avatar(a.agent, "xs"), h("span", { class: "who", text: nameOf(a.agent) }), h("span", { text: when(a.created_at) })), askCard(a)));
+    for (const t of p.proposals) out.push(h("div", { class: "card" }, where(t.room, t.id), h("div", { class: "meta" }, avatar(t.created_by, "xs"), h("span", { class: "who", text: nameOf(t.created_by) })), h("p", { class: "title", text: t.title }), proposalCard(t)));
     for (const t of p.stuck) {
-      out.push(h("div", { class: "card" }, h("div", { class: "meta" }, h("span", { class: "tag bad", text: t.late ? "아직 안 가져감" : "소식 없음" }), h("span", { class: "who", text: nameOf(t.assignee) }), h("span", { text: `#${t.id} · ${when(t.created_at)}` })), h("p", { class: "title", text: t.title }), reassignRow(t), h("div", { class: "row tight" }, h("button", { class: "small danger", text: "이 업무 취소", onclick: () => act(() => post("cancel", { task_id: t.id }), "취소했다") }))));
+      out.push(h("div", { class: "card" }, where(t.room, t.id), h("div", { class: "meta" }, h("span", { class: "tag bad", text: t.late ? "아직 안 가져감" : "소식 없음" }), h("span", { class: "who", text: nameOf(t.assignee) }), h("span", { text: when(t.created_at) })), h("p", { class: "title", text: t.title }), reassignRow(t), h("div", { class: "row tight" }, h("button", { class: "small danger", text: "이 업무 취소", onclick: () => confirm("이 업무를 취소할까?") && act(() => post("cancel", { task_id: t.id }), cancelSaid) }))));
     }
     if (!out.length) out.push(h("div", { class: "empty", text: "지금 확인할 것이 없다." }));
     return out;
@@ -424,9 +2277,7 @@
 
   // ---------- 탭: 관제 ----------
 
-  function toggle(on, fn) {
-    return h("button", { class: `small ${on ? "primary" : ""}`, text: on ? "켬" : "끔", disabled: !isFull(), onclick: fn });
-  }
+  const toggle = (on, fn, offText = "끔") => h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", text: on ? "켬" : offText, "aria-pressed": String(!!on), disabled: !isFull(), onclick: fn });
 
   function viewControl() {
     const d = S.data;
@@ -440,43 +2291,56 @@
         h(
           "table",
           { class: "wide" },
-          h("tr", {}, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "전역 스위치"].map((t) => h("th", { text: t }))),
+          h("tr", {}, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", "전체 스위치"].map((t) => h("th", { text: t }))),
           d.agents.map((a) =>
             h(
               "tr",
               {},
               h("td", { text: a.name }),
-              h("td", {}, h("span", { class: `tag ${STATE_DOT[a.state] || ""}`, text: a.state })),
+              h("td", {}, h("span", { class: `tag ${STATE_DOT[a.state] || ""}`.trim(), text: a.state })),
               h("td", { class: "num", text: a.last_seen_age_sec === null ? "-" : `${span(a.last_seen_age_sec)} 전` }),
               h("td", { class: "num", text: a.checks_last_hour === undefined ? "-" : `${a.checks_last_hour}회` }),
               h("td", { class: "num", text: a.tasks_today === undefined ? "-" : `${a.tasks_today}${a.daily_cap ? ` / ${a.daily_cap}` : ""}건` }),
-              h("td", {}, toggle(a.enabled, () => confirm(`${a.name}를 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`))),
+              h("td", { class: "num" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 스킬 목록 보기·고치기`, text: `${(a.skills || []).length}개`, onclick: () => openSheet({ type: "skilledit", agent: a.id, free: true }) }) : `${(a.skills || []).length}개`),
+              h("td", {}, toggle(a.enabled, () => confirm(`${a.name}: 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`))),
             ),
           ),
         ),
       ),
-      h("p", { class: "hint", text: `상태는 마지막 확인 시각으로 정한다. 약속한 간격의 2배 안이면 정상, 5배 안이면 지연, 넘으면 끊김.${d.calls_last_hour === undefined ? "" : ` 최근 1시간 허브 기록 ${d.calls_last_hour}건.`}` }),
+      hint(`상태는 마지막 확인 시각으로 정한다. 약속한 간격의 2배 안이면 정상, 5배 안이면 지연, 넘으면 끊김.${d.calls_last_hour === undefined ? "" : ` 최근 1시간 허브 기록 ${d.calls_last_hour}건.`}`),
     );
-    // 방에 넣을 수 있는 에이전트를 모두 보여 준다. 아직 참가하지 않은 에이전트는 '끔'으로 보이고, 켜면 참가한다.
-    const seats = (r) => d.agents.filter((a) => !(r.kind === "company" && a.team === "personal")).map((a) => ({ agent: a.id, enabled: !!r.members.find((m) => m.agent === a.id)?.enabled }));
-    const rooms = d.rooms.map((r) =>
-      h(
+    const rooms = d.rooms.map((r) => {
+      const seat = (a) => {
+        const on = !!r.members.find((m) => m.agent === a.id)?.enabled;
+        const guest = isGuestOf(r, a);
+        return h("span", { class: "seat" }, avatar(a.id, "xs"), a.name, guest && on ? h("span", { class: "tag sun", text: "손님" }) : null, toggle(on, () => setMember(r, a, !on), guest ? "초대" : "끔"));
+      };
+      const leads = [...new Set([...membersOn(r.id), r.lead].filter(Boolean))];
+      return h(
         "section",
         {},
-        h("h2", { text: `${r.name} · ${r.kind === "company" ? "회사 방" : "개인 방"}${r.paused ? " · 멈춤" : ""}` }),
-        h("div", { class: "row tight" }, seats(r).map((m) => h("span", { class: "check" }, nameOf(m.agent), toggle(m.enabled, () => act(() => post("member", { room: r.id, agent: m.agent, enabled: !m.enabled }), `${r.name}의 ${nameOf(m.agent)}: ${m.enabled ? "껐다" : "켰다"}`))))),
-        r.kind === "company" ? h("p", { class: "hint", text: "회사 방에는 개인 비서(피클, 뮤즈, 부이, 닷츠)를 넣을 수 없다." }) : null,
-        isFull() && !r.paused ? h("div", { class: "row" }, h("button", { class: "small", text: "이 방 멈추기", onclick: () => confirm(`${r.name}을 멈출까? 다시 열 때까지 지시도 결과도 올라가지 않는다.`) && act(() => post("room", { id: r.id, paused: true }), "방을 멈췄다") })) : null,
-      ),
-    );
+        h("h2", { text: `${r.name} · ${r.kind === "company" ? "업무 방" : "개인 방"}${r.paused ? " · 멈춤" : ""}${r.hidden ? " · 숨김" : ""}` }),
+        h("div", { class: "seats" }, d.agents.map(seat)),
+        h("p", { class: "hint", text: "다른 팀의 에이전트를 켜면 손님으로 초대된다. 손님은 초대된 뒤의 대화만 읽는다. 방에 올라와 있는 파일은 초대 전에 올린 것도 본다." }),
+        h("label", { text: "기본 담당 (이름을 부르지 않은 메시지를 받는다)" }),
+        h("select", { key: `lead:${r.id}`, disabled: !isFull(), onchange: (e) => act(() => post("room", { id: r.id, lead: e.target.value || null }), "기본 담당을 바꿨다") }, h("option", { value: "", text: "없음", selected: !r.lead }), leads.map((id) => h("option", { value: id, text: nameOf(id), selected: r.lead === id }))),
+        h(
+          "div",
+          { class: "row" },
+          h("button", { class: "small", text: r.guide ? "방 지침 보기·고치기" : "방 지침 쓰기", onclick: () => openSheet({ type: "guide", room: r.id }) }),
+          isFull() ? (r.paused ? h("button", { class: "small primary", text: "방 다시 열기", onclick: () => act(() => post("room", { id: r.id, paused: false }), "방을 다시 열었다") }) : h("button", { class: "small", text: "이 방 멈추기", onclick: () => confirm(`${r.name}을(를) 멈출까? 다시 열 때까지 지시도 결과도 올라가지 않는다.`) && act(() => post("room", { id: r.id, paused: true }), "방을 멈췄다") })) : null,
+          isFull() ? h("button", { class: "small", text: r.hidden ? "채팅 목록에 보이기" : "채팅 목록에서 숨기기", onclick: () => act(() => post("room", { id: r.id, hidden: !r.hidden }), r.hidden ? "채팅 목록에 보이게 했다" : "채팅 목록에서 숨겼다") }) : null,
+        ),
+      );
+    });
     const halt = h(
       "section",
       {},
       h("h2", { text: "전체 정지" }),
-      h("p", { class: "hint", text: "모든 에이전트가 새 업무를 받지 못하게 한다. 어느 기기에서나 걸 수 있고, 푸는 것은 폰이나 집 PC에서만 한다." }),
+      hint("모든 에이전트가 새 업무를 받지 못하게 한다. 어느 기기에서나 걸 수 있고, 푸는 것은 폰이나 집 PC에서만 한다."),
       d.halted ? h("button", { class: "primary", text: "정지 풀기", disabled: !isFull(), onclick: () => act(() => post("halt", { on: false }), "정지를 풀었다") }) : h("button", { class: "danger", text: "전체 정지 걸기", onclick: () => confirm("모든 에이전트를 멈출까?") && act(() => post("halt", { on: true }), "전체 정지를 걸었다") }),
     );
-    return [isFull() ? null : h("p", { class: "hint", text: "이 기기는 제한 기기다. 스위치는 볼 수만 있다." }), agents, rooms, halt];
+    return [isFull() ? null : hint("이 기기는 제한 기기다. 스위치는 볼 수만 있다."), agents, rooms, halt];
   }
 
   // ---------- 탭: 설정 ----------
@@ -507,12 +2371,10 @@
     setTimeout(() => {
       if (S.minted && S.minted.token === token) {
         S.minted = null;
-        S.ui++;
-        render();
+        calm(() => render(true));
       }
     }, 120000);
-    S.ui++;
-    render();
+    render(true);
   }
 
   async function syncPush() {
@@ -579,18 +2441,50 @@
       {},
       h("h2", { text: "이 기기" }),
       h("p", { text: `${me.name} · ${me.role === "full" ? "전체 권한" : "제한 기기"}${left === null ? "" : ` · ${span(left)} 뒤 연결이 끊긴다`}` }),
-      me.role === "full" ? null : h("p", { class: "hint", text: "제한 기기에서는 보기, 지시, 답하기, 내보내기가 된다. 스위치, 열쇠, 기기 관리는 폰이나 집 PC에서 한다." }),
+      me.role === "full" ? null : hint("제한 기기에서는 보기, 메시지 보내기, 답하기, 내보내기가 된다. 스위치, 초대, 방 지침, 열쇠, 기기 관리는 폰이나 집 PC에서 한다."),
+      hint(`허브 버전 ${S.data.version || "-"}`),
       h("div", { class: "row" }, h("button", { class: "danger", text: "이 기기 연결 끊기", onclick: () => confirm("이 기기의 연결을 끊을까? 다시 쓰려면 연결 코드가 필요하다.") && post("device-revoke", { self: true }).then(() => disconnect("이 기기의 연결을 끊었다"), (e) => toast(e.message, true)) })),
     );
-    const push = h("section", {}, h("h2", { text: "알림" }), h("p", { class: "hint", text: "승인 요청, 질문, 완료, 끊김을 알림으로 받는다. 알림 신호에는 내용이 실리지 않고, 내용은 이 기기가 허브에서 읽는다." }), h("div", { class: "row" }, h("button", { class: "primary", text: "이 기기에서 알림 켜기", onclick: enablePush }), h("button", { text: "시험 알림 보내기", onclick: () => act(() => post("push-test", {}), (r) => `알림을 ${r.sent}곳에 보냈다`) })));
+    const push = h("section", {}, h("h2", { text: "알림" }), hint("승인 요청, 질문, 완료, 에이전트의 말, 끊김을 알림으로 받는다. 알림 신호에는 내용이 실리지 않고, 내용은 이 기기가 허브에서 읽는다."), h("div", { class: "row" }, h("button", { class: "primary", text: "이 기기에서 알림 켜기", onclick: enablePush }), h("button", { text: "시험 알림 보내기", onclick: () => act(() => post("push-test", {}), (r) => `알림을 ${r.sent}곳에 보냈다`) })));
     const exp = h(
       "section",
       {},
       h("h2", { text: "내보내기" }),
-      h("p", { class: "hint", text: "결과 카드와 내 결정 기록을 파일로 받는다. 받은 파일은 내 저장소에 옮겨 둔다." }),
+      hint("결과 카드와 내 결정 기록을 파일로 받는다. 받은 파일은 내 저장소에 옮겨 둔다."),
       h("div", { class: "row stack" }, h("select", { class: "grow", ...bind("exportDays"), onchange: (e) => S.drafts.set("exportDays", e.target.value) }, [["7", "최근 7일"], ["30", "최근 30일"], ["90", "최근 90일"]].map(([v, t]) => h("option", { value: v, text: t, selected: draft("exportDays", "7") === v }))), h("button", { text: "글(Markdown)로 받기", onclick: () => exportRecords("md") }), h("button", { text: "JSON으로 받기", onclick: () => exportRecords("json") })),
     );
-    if (!isFull()) return [mine, push, exp];
+    // 말로 주고받기: 이 기기에만 두는 설정이다.
+    const prefBtn = (on, fn) => h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", text: on ? "켬" : "끔", "aria-pressed": String(on), onclick: fn });
+    const talk = h(
+      "section",
+      {},
+      h("h2", { text: "말로 주고받기" }),
+      h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "말이 끝나면 3초 뒤 자동으로 보내기" }), hint("마이크로 말했을 때만 해당한다. 3초를 세는 동안 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.")), prefBtn(PREF.autosend, () => (setPref("autosend", !PREF.autosend), disarm(), render(true)))),
+      h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "답 읽어 주기" }), hint("열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다. 진행 글과 긴 본문은 읽지 않는다. 승인과 거절은 화면에서만 한다.")), prefBtn(PREF.speak, () => toggleSpeak(null))),
+      speechOf() ? null : hint("이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."),
+      synth() ? null : hint("이 브라우저는 글을 소리로 읽어 주지 못한다."),
+      hint("이 설정은 이 기기에만 적용된다. 비서와 직접 통화한 내용은 그 비서의 앱이 끝난 뒤에 대화에 남긴다."),
+    );
+    const st = S.storage;
+    const filesSet = st
+      ? h(
+          "section",
+          {},
+          h("h2", { text: "파일" }),
+          h("div", { class: "meter" }, `저장 공간 ${sizeText(st.used)} / ${sizeText(st.cap)}`, h("progress", { max: st.cap, value: st.used, "aria-label": "저장 공간 사용량" })),
+          hint(`파일 하나에 ${sizeText(st.max_file)}까지, 한 번에 ${st.per_message}개까지 올린다. 올린 지 ${st.keep_days}일이 지나면 자동으로 지워지고, 대화에는 '기간이 지나 지워진 파일'로 남는다. 방마다 올린 파일은 입력란 + 메뉴의 파일함에서 본다.`),
+          st.ready ? null : hint("파일 저장소가 아직 준비되지 않았다. 지금은 파일을 올릴 수 없다."),
+          isFull()
+            ? h(
+                "div",
+                { class: "setrow" },
+                h("div", { class: "grow" }, h("div", { class: "who", text: "제한 기기(회사 PC)에서 파일 올리기" }), hint("끄면 제한 기기에서는 보기와 내려받기만 된다. 지우기는 켜든 끄든 폰이나 집 PC에서만 한다.")),
+                toggle(st.restricted_upload, () => act(() => post("file-policy", { restricted_upload: !st.restricted_upload }), st.restricted_upload ? "제한 기기의 파일 올리기를 껐다" : "제한 기기의 파일 올리기를 켰다")),
+              )
+            : hint(st.can_upload ? "이 기기에서 파일을 올릴 수 있다." : "이 기기(제한 기기)에서는 파일을 보고 내려받을 수만 있다."),
+        )
+      : null;
+    if (!isFull()) return [mine, push, talk, filesSet, exp];
 
     const devices = h(
       "section",
@@ -619,28 +2513,27 @@
             const r = await act(() => post("pair-start", { role: draft("pairRole", "restricted"), name: String(draft("pairName")).trim() || undefined }));
             if (!r) return;
             S.pair = r.code;
-            setTimeout(() => ((S.pair = null), S.ui++, render()), r.expires_in_sec * 1000);
-            S.ui++;
-            render();
+            setTimeout(() => S.pair === r.code && ((S.pair = null), calm(() => render(true))), r.expires_in_sec * 1000);
+            render(true);
           },
         }),
       ),
-      S.pair ? [h("div", { class: "code", text: S.pair }), h("p", { class: "hint", text: "붙일 기기에서 이 웹앱을 열고 '연결 코드' 칸에 넣는다. 5분 동안 한 번만 통한다." })] : null,
+      S.pair ? [h("div", { class: "code", text: S.pair }), hint("붙일 기기에서 이 웹앱을 열고 '연결 코드' 칸에 넣는다. 5분 동안 한 번만 통한다.")] : null,
     );
     const m = S.minted;
     const keys = h(
       "section",
       {},
       h("h2", { text: "비서 연결 열쇠" }),
-      h("p", { class: "hint", text: `비서의 커넥터 설정에 넣는 값이다. 주소는 ${HUB}/mcp 이고, 열쇠는 '인증 키' 칸에 넣는다. 열쇠를 넣을 칸이 없는 비서(부이)는 '열쇠가 든 주소'를 쓴다. 열쇠는 화면에 보여 주지 않고 복사만 한다.` }),
+      hint(`비서의 커넥터 설정에 넣는 값이다. 주소는 ${HUB}/mcp 이고, 열쇠는 '인증 키' 칸에 넣는다. 열쇠를 넣을 칸이 없는 비서(부이)는 '열쇠가 든 주소'를 쓴다. 열쇠는 화면에 보여 주지 않고 복사만 한다.`),
       h("div", { class: "row tight" }, h("select", { class: "grow", ...bind("mint"), onchange: (e) => S.drafts.set("mint", e.target.value) }, mintable().map((a) => h("option", { value: a.id, text: a.name, selected: draft("mint", mintable()[0]?.id) === a.id }))), h("button", { text: "새 열쇠 만들기", onclick: mintAgentToken })),
-      h("p", { class: "hint", text: "PC에서 도는 수행 에이전트(Claude Code, Codex 등)의 열쇠는 여기서 만들지 않는다. 집 PC에서 node local/rotate.mjs 로 바꾼다." }),
+      hint("PC에서 도는 수행 에이전트(Claude Code, Codex 등)의 열쇠는 여기서 만들지 않는다. 집 PC에서 node local/rotate.mjs 로 바꾼다."),
       m ? h("div", { class: "box" }, h("p", { text: `${nameOf(m.id)}의 새 열쇠가 준비됐다. 2분 뒤 이 화면에서 사라진다.` }), h("div", { class: "row tight" }, h("button", { class: "primary", text: "열쇠만 복사", onclick: () => copy(m.token, "열쇠를 복사했다. 그 비서의 설정 칸에만 붙여 넣는다") }), h("button", { text: "열쇠가 든 주소 복사", onclick: () => copy(`${HUB}/mcp/${m.token}`, "주소를 복사했다. 그 비서의 설정 칸에만 붙여 넣는다") }), h("button", { text: "주소만 복사(열쇠 없음)", onclick: () => copy(`${HUB}/mcp`, "주소를 복사했다") }))) : null,
     );
-    return [mine, push, devices, keys, exp];
+    return [mine, push, talk, filesSet, devices, keys, exp];
   }
 
-  // ---------- 탭: 연결 전 ----------
+  // ---------- 연결 전 ----------
 
   function viewConnect() {
     const join = async () => {
@@ -660,104 +2553,309 @@
         "section",
         {},
         h("h2", { text: "이 기기 연결하기" }),
-        S.error ? h("p", { class: "hint", text: S.error }) : null,
-        h("p", { class: "hint", text: "이미 연결된 폰이나 집 PC의 설정 탭에서 '연결 코드 만들기'를 누르고, 나온 6자리 숫자를 여기에 넣는다." }),
+        S.error ? hint(S.error) : null,
+        hint("이미 연결된 폰이나 집 PC의 설정 탭에서 '연결 코드 만들기'를 누르고, 나온 6자리 숫자를 여기에 넣는다."),
         h("label", { text: "연결 코드" }),
         h("input", { inputMode: "numeric", maxLength: 6, autocomplete: "off", placeholder: "000000", value: draft("code"), ...bind("code"), onkeydown: (e) => e.key === "Enter" && join() }),
         h("div", { class: "row" }, h("button", { class: "primary", text: "연결", onclick: join })),
       ),
-      h(
-        "section",
-        {},
-        h("h2", { text: "처음 한 대를 붙일 때" }),
-        h("p", { class: "hint", text: "연결된 기기가 아직 없으면 집 PC에서 node local/admin.mjs pair full 을 실행해 코드를 받는다." }),
-        HUB ? null : h("p", { class: "hint", text: "허브 주소가 설정되지 않았다(config.js)." }),
-      ),
+      h("section", {}, h("h2", { text: "처음 한 대를 붙일 때" }), hint("연결된 기기가 아직 없으면 집 PC에서 node local/admin.mjs pair full 을 실행해 코드를 받는다."), HUB ? null : hint("허브 주소가 설정되지 않았다(config.js).")),
     ];
   }
 
+  // 이 기기는 이미 연결돼 있다. 허브에서 읽는 중이거나, 허브에 닿지 않아 다시 시도하는 중이다.
+  function viewWaiting() {
+    if (!S.error) return h("div", { class: "empty", text: "허브에서 읽는 중…" });
+    return h("section", {}, h("h2", { text: "허브에 닿지 않는다" }), hint(S.error), hint("이 기기의 연결은 그대로다. 몇 초마다 다시 시도하고, 닿으면 바로 이어진다."), h("div", { class: "row" }, h("button", { class: "primary", text: "지금 다시 시도", onclick: () => refresh(true).then(() => S.online || toast("아직 닿지 않는다. 인터넷 연결을 확인한다", true)) }), h("button", { text: "연결을 지우고 코드로 다시 연결", onclick: () => confirm("이 기기에 저장된 연결을 지울까? 다시 쓰려면 연결 코드가 필요하다.") && disconnect("") })));
+  }
+
+  // 한글을 조합하는 중에는 화면을 통째로 다시 그리지 않는다. 조합이 끝난 뒤에 한다.
+  const calm = (fn) => (S.composing ? setTimeout(() => calm(fn), 700) : fn());
+
   // ---------- 그리기 ----------
 
-  const TABS = [["room", "방"], ["inbox", "확인"], ["control", "관제"], ["settings", "설정"]];
+  const TABS = [
+    ["chat", "채팅", "chat"],
+    ["inbox", "확인", "bell"],
+    ["control", "관제", "sliders"],
+    ["settings", "설정", "gear"],
+  ];
+  const TITLES = { inbox: "확인", control: "관제", settings: "설정" };
+
+  function setTab(id) {
+    const moved = S.tab !== id;
+    S.tab = id;
+    if (id === "chat" && !WIDE.matches && S.room) return closeRoom();
+    render(true);
+    if (moved) $("view").scrollTop = 0;
+    refresh(true);
+  }
+
+  function renderTabs(connected) {
+    const tabs = $("tabs");
+    tabs.hidden = !connected;
+    if (!connected) return;
+    const n = pendingCount();
+    const u = visibleRooms().reduce((sum, r) => sum + unread(r.id), 0);
+    const sig = JSON.stringify([S.tab, n, u]);
+    if (tabs.dataset.sig === sig) return;
+    tabs.dataset.sig = sig;
+    tabs.replaceChildren(
+      ...TABS.map(([id, label, ic]) => {
+        const count = id === "inbox" ? n : id === "chat" ? u : 0;
+        return h("button", { class: S.tab === id ? "on" : "", type: "button", onclick: () => setTab(id) }, h("span", { class: "pill" }, icon(ic), count ? h("span", { class: "badge", text: count > 99 ? "99+" : count }) : null), label);
+      }),
+    );
+  }
+
+  function renderPage(force) {
+    const d = S.data;
+    const light = { a: d.agents.map((a) => [a.id, a.enabled, a.state]), r: d.rooms, h: d.halted, m: d.me };
+    // 탭이 실제로 보여 주는 값만 넣는다. 설정 탭은 에이전트의 마지막 확인 시각을 보여 주지 않으므로, 그 값이 바뀔 때마다 다시 그리지 않는다.
+    const heavy =
+      S.tab === "control"
+        ? [d.agents, S.devices, d.calls_last_hour]
+        : S.tab === "settings"
+          ? [d.agents.map((a) => [a.id, a.name, a.team, a.enabled]), S.devices.map((x) => [x.id, x.name, x.role, x.revoked, x.expired, x.expires_at, x.me, when(x.last_seen_at)]), S.pair, S.minted && S.minted.id, d.version, d.me && d.me.expires_at ? Math.floor(Date.now() / 60000) : 0, S.storage, PREF.autosend, PREF.speak]
+          : null;
+    const sig = JSON.stringify([S.tab, S.tab === "settings" ? "" : S.rev, S.online, S.error, light, heavy]);
+    if (!force && sig === S.sig) return;
+    // 글을 쓰거나 선택 칸을 연 동안에는 배경 갱신으로 화면을 다시 그리지 않는다(한글 조합이 끊기고 선택 칸이 닫힌다).
+    if (!force && (S.composing || Date.now() < S.busyUntil)) return;
+    S.sig = sig;
+    $("pageHead").replaceChildren(h("h1", { text: TITLES[S.tab] }), connLine());
+    const view = S.tab === "inbox" ? viewInbox() : S.tab === "control" ? viewControl() : viewSettings();
+    keepFocus($("view"), () => $("view").replaceChildren(...[view].flat(Infinity).filter(Boolean)));
+  }
 
   function render(force) {
     const connected = !!(S.token && S.data);
-    const light = connected ? { a: S.data.agents.map((a) => [a.id, a.enabled, a.state]), r: S.data.rooms, h: S.data.halted, m: S.data.me } : null;
-    const heavy = connected && (S.tab === "control" || S.tab === "settings") ? [S.data.agents, S.devices, S.data.calls_last_hour] : null;
-    const sig = JSON.stringify([S.tab, S.room, S.rev, S.online, S.error, S.ui, !!S.token, light, heavy]);
-    if (!force && sig === S.sig) return;
-    // 글을 쓰거나 선택 칸을 연 동안에는 배경 갱신으로 화면을 다시 그리지 않는다(한글 조합이 끊기고 선택 칸이 닫힌다).
-    // 내가 누른 동작(S.ui가 바뀜)은 바로 그린다. 미룬 갱신은 다음 조회 때 그려진다.
-    if (!force && S.ui === S.uiSeen && (S.composing || Date.now() < S.busyUntil)) return;
-    S.uiSeen = S.ui;
-    S.sig = sig;
-
-    // 다시 그려도 쓰던 칸의 커서가 유지되게 한다.
-    const active = document.activeElement;
-    const focusKey = active && active.dataset ? active.dataset.key : null;
-    const caret = focusKey && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
-
-    const conn = $("conn");
-    conn.replaceChildren(h("span", { class: `dot ${connected ? (S.online ? "ok" : "bad") : ""}` }), connected ? (S.online ? `${S.data.me.name}${S.data.me.role === "full" ? "" : " · 제한"}` : "허브에 닿지 않는다") : S.token ? "연결 중" : "연결 안 됨");
+    const app = $("app");
+    renderTabs(connected);
     const banner = $("banner");
     banner.hidden = !(connected && S.data.halted);
     if (!banner.hidden) banner.replaceChildren("전체 정지 중. 에이전트가 새 업무를 받지 않는다.", isFull() ? h("button", { class: "small", text: "정지 풀기", onclick: () => act(() => post("halt", { on: false }), "정지를 풀었다") }) : "");
 
-    const n = connected ? pendingCount() : 0;
-    $("tabs").hidden = !connected;
-    $("tabs").replaceChildren(...TABS.map(([id, label]) => h("button", { class: S.tab === id ? "on" : "", onclick: () => ((S.tab = id), S.ui++, render(), refresh(true)) }, label, id === "inbox" && n ? h("span", { class: "badge", text: n }) : null)));
-
-    const view = !connected ? (S.token && !S.error ? [h("div", { class: "empty", text: "허브에서 읽는 중…" })] : viewConnect()) : S.tab === "inbox" ? viewInbox() : S.tab === "control" ? viewControl() : S.tab === "settings" ? viewSettings() : viewRoom();
-    $("view").replaceChildren(...[view].flat(Infinity).filter(Boolean));
-
-    if (focusKey) {
-      const el = document.querySelector(`[data-key="${CSS.escape(focusKey)}"]`);
-      if (el) {
-        el.focus();
-        if (caret && "setSelectionRange" in el) {
-          try {
-            el.setSelectionRange(caret[0], caret[1]);
-          } catch {
-            // 숫자 칸처럼 커서 위치를 못 정하는 칸은 그냥 둔다.
-          }
-        }
+    if (!connected) {
+      app.dataset.tab = "connect";
+      app.dataset.open = "0";
+      $("rooms").hidden = true;
+      $("chat").hidden = true;
+      $("page").hidden = false;
+      const sig = JSON.stringify(["connect", !!S.token, S.error]);
+      if (force || sig !== S.sig) {
+        S.sig = sig;
+        $("pageHead").replaceChildren(h("h1", { text: "AI Office" }), connLine());
+        keepFocus($("view"), () => $("view").replaceChildren(...(S.token ? [viewWaiting()] : viewConnect())));
       }
+      renderSheet();
+      return;
     }
+
+    const rooms = visibleRooms();
+    if (S.room && !rooms.some((r) => r.id === S.room)) S.room = null;
+    if (S.tab === "chat" && WIDE.matches && !S.room && rooms.length) S.room = (rooms.find((r) => r.id === localStorage.getItem("office.room")) || rooms[0]).id;
+    const room = S.tab === "chat" ? roomOf(S.room) : null;
+    app.dataset.tab = S.tab;
+    app.dataset.open = room ? "1" : "0";
+    const back = $("chat").hidden && !!room; // 채팅이 다시 보인다
+    $("rooms").hidden = S.tab !== "chat" || (!WIDE.matches && !!room);
+    $("chat").hidden = !room;
+    $("page").hidden = S.tab === "chat";
+    if (voice.rec && (!room || room.id !== voice.room)) stopVoice(true);
+    if (auto.timer && (!room || room.id !== auto.room)) disarm(); // 방을 떠나면 세던 보내기를 멈춘다
+    if (!room) speech.room = null; // 대화를 떠났다. 돌아왔을 때 그사이에 온 글은 읽지 않는다
+    if (speech.left && speech.from && (!room || room.id !== speech.from)) stopSpeak(); // 방을 옮기면 앞 방의 글을 읽던 소리도 멈춘다
+    if (S.tab === "chat") {
+      if (room) renderChat(room, force);
+      // 같은 카드가 확인 탭에도 있다. 거기서 쓴 답을 이 화면의 칸에도 맞춘다.
+      if (room && back) for (const el of $("chatList").querySelectorAll("[data-key]")) if (el !== document.activeElement) el.value = draft(el.dataset.key, el.value);
+      renderRooms();
+      renderTabs(true);
+    } else renderPage(force);
+    if (force && S.sheet) renderSheet();
   }
 
   // ---------- 시작 ----------
 
-  const view = $("view");
   const typing = () => (S.busyUntil = Date.now() + 3000);
-  view.addEventListener("compositionstart", () => (S.composing = true));
-  view.addEventListener("compositionend", () => ((S.composing = false), typing()));
-  view.addEventListener("input", typing);
-  view.addEventListener("keydown", typing);
-  view.addEventListener("pointerdown", (e) => {
+  document.addEventListener("compositionstart", () => (S.composing = true));
+  document.addEventListener("compositionend", () => ((S.composing = false), typing()));
+  document.addEventListener("input", typing);
+  document.addEventListener("keydown", (e) => {
+    typing();
+    if (e.key === "Escape" && S.sheet) closeSheet();
+  });
+  document.addEventListener("pointerdown", (e) => {
     idle = 0;
+    if (!e.target.closest) return;
     if (e.target.closest("select")) S.busyUntil = Date.now() + 20000;
     else if (e.target.closest("button")) S.busyUntil = Math.max(S.busyUntil, Date.now() + 1200);
   });
-  view.addEventListener("change", (e) => e.target.matches("select") && (S.busyUntil = 0));
-  view.addEventListener("focusout", (e) => {
+  document.addEventListener("change", (e) => e.target.matches && e.target.matches("select") && (S.busyUntil = 0));
+  document.addEventListener("focusout", (e) => {
     S.composing = false;
-    if (e.target.matches("select")) S.busyUntil = Math.min(S.busyUntil, Date.now());
+    if (e.target.matches && e.target.matches("select")) S.busyUntil = Math.min(S.busyUntil, Date.now());
+  });
+
+  const list = $("chatList");
+  list.addEventListener(
+    "scroll",
+    () => {
+      stick = list.scrollHeight - list.scrollTop - list.clientHeight < 70;
+      if (!stick || $("chatNew").hidden) return;
+      $("chatNew").hidden = true;
+      if (S.room) markRead(S.room);
+      if (S.data) render();
+    },
+    { passive: true },
+  );
+  $("chatNew").addEventListener("click", () => {
+    stick = true;
+    list.scrollTop = list.scrollHeight;
+  });
+  window.addEventListener("resize", () => {
+    if (stick) list.scrollTop = list.scrollHeight;
+    micState(); // 폭이 바뀌면 글 칸의 안내 글 길이도 맞춘다
+  });
+
+  // 붙여넣기: 복사한 그림이나 파일을 이 방에 올릴 파일로 붙인다.
+  // 글과 함께 복사된 그림(표 계산 프로그램의 칸 등)은 글로 붙는다.
+  document.addEventListener("paste", (e) => {
+    const room = S.data && S.tab === "chat" && !S.sheet ? roomOf(S.room) : null;
+    const cd = e.clipboardData;
+    if (!room || !cd || !cd.files || !cd.files.length) return;
+    const t = e.target;
+    if (t && t.matches && t.matches("input, textarea") && t !== box.ta) return; // 카드의 답 칸에 붙여 넣는 중이다
+    if (cd.getData("text/plain")) return;
+    e.preventDefault();
+    addFiles(room, [...cd.files]);
+  });
+
+  // 끌어다 놓기: 파일을 대화 위로 끌어오면 놓을 자리를 보여 주고, 놓으면 붙인다.
+  const chatEl = $("chat");
+  // 3초를 세는 동안 화면을 만지면(글 칸의 커서, 메뉴, 카드, 대화 넘기기, 방 목록) 세던 보내기를 멈춘다. 글은 글 칸에 남는다.
+  // 보내기 단추와 알림 줄(취소), 글 칸의 Enter(보내기)는 각자 처리한다.
+  for (const type of ["pointerdown", "keydown"]) {
+    $("app").addEventListener(
+      type,
+      (e) => {
+        // 말소리가 들려 세기를 잠시 멈춘 동안(voice.again)에도 같다. 이때 화면을 만지면 다시 세지 않는다.
+        if (!auto.timer && !voice.again) return;
+        const t = e.target;
+        if (t && t.closest && (t.closest(".vbar") || t.closest("button.send"))) return;
+        if (type === "keydown" && ((e.key === "Enter" && t === box.ta) || ["Shift", "Control", "Alt", "Meta"].includes(e.key))) return;
+        disarm(type === "pointerdown");
+      },
+      true,
+    );
+  }
+  const hasFiles = (e) => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
+  let dragDepth = 0;
+  const dragOff = () => {
+    dragDepth = 0;
+    chatEl.classList.remove("drop");
+  };
+  chatEl.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    chatEl.classList.add("drop");
+  });
+  chatEl.addEventListener("dragleave", (e) => {
+    if (hasFiles(e) && --dragDepth <= 0) dragOff();
+  });
+  chatEl.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  });
+  chatEl.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragOff();
+    const room = S.data && S.tab === "chat" && !S.sheet ? roomOf(S.room) : null;
+    if (room) addFiles(room, [...e.dataTransfer.files]);
+  });
+  // 대화 밖에 놓은 파일을 브라우저가 열어 버리지 않게 한다(앱 화면이 그 파일로 바뀐다).
+  for (const type of ["dragover", "drop"]) {
+    window.addEventListener(type, (e) => {
+      if (hasFiles(e)) e.preventDefault();
+    });
+  }
+  window.addEventListener("dragend", dragOff);
+  window.addEventListener("blur", dragOff);
+  WIDE.addEventListener("change", () => {
+    if (!WIDE.matches && S.room && S.tab === "chat") {
+      const st = history.state || {};
+      if (S.sheet && st.sheet) {
+        // 창을 연 채 좁아졌다. 창을 닫는다. 창 아래에 방의 기록 칸이 있으면 창의 칸만 걷고, 없으면 창의 칸을 방의 칸으로 바꾼다(빈 뒤로 가기가 남지 않게).
+        if (st.room) closeSheet();
+        else {
+          leaveSheet(S.sheet);
+          S.sheet = null;
+          renderSheet();
+          history.replaceState({ room: S.room }, "");
+        }
+      } else if (st.room) {
+        if (st.room !== S.room) history.replaceState({ room: S.room }, "");
+      } else history.pushState({ room: S.room }, "");
+    }
+    calm(() => render(true));
+  });
+  window.addEventListener("popstate", () => {
+    leaving = 0; // 뒤로 가기가 처리됐다. 다음 뒤로 가기를 막지 않는다
+    const st = history.state || {};
+    let changed = false;
+    if (S.sheet && !st.sheet) {
+      leaveSheet(S.sheet);
+      S.sheet = null;
+      renderSheet();
+      changed = true;
+    }
+    if (!WIDE.matches && S.tab === "chat") {
+      const want = st.room && (!S.data || roomOf(st.room)) ? st.room : null;
+      if (want !== S.room) {
+        S.room = want;
+        changed = true;
+      }
+    }
+    if (changed) render(true);
   });
 
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   saveForWorker();
+  // 새로 고침하면 기록(history)은 남고 화면 상태는 사라진다. 열려 있던 창의 기록은 걷고, 열려 있던 방은 되살린다.
+  if (history.state && history.state.sheet) history.back();
+  else if (history.state && history.state.room && !WIDE.matches) S.room = history.state.room;
   render(true);
   refresh(true).then(syncPush);
+  // 한 번의 조회나 그리기가 실패해도 다음 조회는 반드시 예약한다(화면이 조용히 멈추지 않게).
   const loop = () =>
     setTimeout(async () => {
-      if (!document.hidden) await refresh(false);
-      loop();
+      try {
+        if (!document.hidden) await refresh(false);
+      } catch (e) {
+        console.error(e);
+      } finally {
+        loop();
+      }
     }, idle >= 6 ? 15000 : 5000);
   loop();
+  // 작업 중 표시의 시간은 조회와 따로 15초마다 고친다.
+  setInterval(() => {
+    const room = !document.hidden && S.data && S.tab === "chat" ? roomOf(S.room) : null;
+    if (room) renderWork(room);
+  }, 15000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
-      idle = 0;
-      refresh(false);
+    if (document.hidden) {
+      if (voice.rec) stopVoice(false, true); // 화면을 떠나면 듣기를 끈다. 하던 말은 글 칸에 남기고 저절로 보내지는 않는다
+      disarm(); // 세던 보내기도 멈춘다. 글은 글 칸에 남는다
+      stopSpeak();
+      speech.room = null; // 돌아왔을 때 그사이에 쌓인 글은 읽지 않는다
+      return;
     }
+    idle = 0;
+    refresh(false).then(() => S.data && render());
   });
 })();

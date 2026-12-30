@@ -16,7 +16,7 @@
   const FINE = matchMedia("(pointer: fine)");
   // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
   // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
-  const APP_VERSION = "0.4.1-5";
+  const APP_VERSION = "0.4.2";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -324,20 +324,23 @@
   // 글에서 부른 이름 찾기. 허브와 같은 규칙이다(허브가 준 이름표를 쓴다). 미리 보기용이고, 실제 판단은 허브가 한다.
   const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // 허브의 mentionsIn과 같은 규칙이다(받는 사람 미리 보기가 허브의 배정과 어긋나지 않게). 한글 이름은 글머리이거나 앞 글자가 글자·숫자가 아닐 때만 맞춘다.
+  // 별칭(own)과 @ 전용 이름은 뒤에 조사(tail)만 올 수 있다. 0.4.1까지의 허브는 own과 tail을 주지 않으므로 그때는 뒤쪽을 보지 않는다.
   function mentionsIn(text, agents) {
-    const s = String(text ?? "").normalize("NFC").toLowerCase();
+    const s = String(text ?? "").replace(/[\u318d\u2460-\u24ff\u3200-\u32ff\u2122\u2120\u00b2\u00b3\u00b9\u2070-\u209f]/g, " ").normalize("NFKC").toLowerCase();
+    const isAscii = (name) => /^[\x20-\x7e]+$/.test(name);
     const hits = [];
     for (const a of agents) {
       const m = a.mention || { bare: [String(a.name || "").toLowerCase(), a.id], at: [] };
+      const own = m.own || [];
+      const tailOf = (name) => (isAscii(name) || !m.tail ? "(?![a-z0-9])" : `${m.tail}(?!\\p{N}|(?![\\u1100-\\u11ff])\\p{L})`);
       let at = -1;
       for (const name of m.bare) {
         if (!name) continue;
-        const ascii = /^[\x20-\x7e]+$/.test(name);
-        const r = (ascii ? new RegExp(`(?:^|[^a-z0-9])@?${escapeRe(name)}(?![a-z0-9])`) : new RegExp(`(?:^|[^\\p{L}\\p{N}])@?${escapeRe(name)}`, "u")).exec(s);
+        const r = new RegExp(`(?:^|[^${isAscii(name) ? "a-z0-9" : "\\p{L}\\p{N}"}])@?${escapeRe(name)}${isAscii(name) || own.includes(name) ? tailOf(name) : ""}`, "u").exec(s);
         if (r && (at < 0 || r.index < at)) at = r.index;
       }
       for (const name of m.at) {
-        const r = new RegExp(`@${escapeRe(name)}(?![a-z0-9])`).exec(s);
+        const r = new RegExp(`@${escapeRe(name)}${tailOf(name)}`, "u").exec(s);
         if (r && (at < 0 || r.index < at)) at = r.index;
       }
       if (at >= 0) hits.push([at, a.id]);
@@ -2489,9 +2492,9 @@
       return [
         `${a.name}의 별칭`,
         [
-          hint(`음성 입력이 이 비서의 이름(${a.name})을 다르게 받아 적을 때 그 말을 적는다. 여러 개는 쉼표나 줄바꿈으로 나눈다(빈칸으로만 띄어 쓰면 한 개의 말로 저장된다). 글에서 이 말로 시작하는 낱말이 나오면 이 비서를 부른 것으로 본다(앞말에 붙여 쓰면 알아보지 못한다).`),
+          hint(`음성 입력이 이 비서의 이름(${a.name})을 다르게 받아 적을 때 그 말을 적는다. 여러 개는 쉼표나 줄바꿈으로 나눈다(빈칸으로만 띄어 쓰면 한 개의 말로 저장된다). 글에 이 말이 나오면 이 비서를 부른 것으로 본다. 뒤에는 조사만 붙을 수 있다('미즈는'은 되고 '미즈노'는 아니다). 앞말이나 뒷말에 붙여 쓰면 알아보지 못한다.`),
           h("textarea", { rows: 3, value: draft(key, init), key, disabled: !isFull(), placeholder: "예) 미즈, 뮤주", "aria-label": `${a.name}의 별칭`, ...bind(key) }),
-          hint("흔히 쓰는 낱말이나 다른 낱말의 앞머리가 되는 말은 넣지 않는다(그 말로 시작하는 낱말이 든 글이 모두 이 비서에게 간다). 다른 비서의 이름과 겹치는 말은 저장되지 않는다. 저장하면 목록 전체가 이 내용으로 바뀐다."),
+          hint("흔히 쓰는 낱말은 넣지 않는다(그 말이 든 글이 모두 이 비서에게 간다). 다른 비서의 이름과 겹치는 말은 저장되지 않는다. 저장하면 목록 전체가 이 내용으로 바뀐다."),
           isFull() ? h("div", { class: "row" }, h("button", { class: "primary grow", type: "button", text: "저장", onclick: save }), h("button", { type: "button", text: "닫기", onclick: done })) : hint("고치는 것은 폰이나 집 PC에서 한다."),
         ],
       ];

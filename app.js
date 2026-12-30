@@ -16,7 +16,7 @@
   const FINE = matchMedia("(pointer: fine)");
   // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
   // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
-  const APP_VERSION = "0.4.1-2";
+  const APP_VERSION = "0.4.1-3";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -343,6 +343,91 @@
       if (at >= 0) hits.push([at, a.id]);
     }
     return hits.sort((x, y) => x[0] - y[0]).map((x) => x[1]);
+  }
+
+  // 이름 보정: 음성이 비서 이름을 비슷하게 잘못 받아 적은 말("미즈")을 찾는다. 찾기만 하고, 고칠지는 사용자가 정한다.
+  // 한글 한 글자를 첫소리·가운뎃소리·끝소리 번호로 푼다. 한글이 아니면 null.
+  function jamoOf(ch) {
+    const c = String(ch).charCodeAt(0) - 0xac00;
+    return c < 0 || c > 11171 ? null : [Math.floor(c / 588), Math.floor((c % 588) / 28), c % 28];
+  }
+  // 글자 수가 같은 두 한글 말에서 서로 다른 자모의 수. 견줄 수 없으면 Infinity.
+  // 첫소리는 소리가 가까운 것끼리(ㄱㄲㅋ, ㄷㄸㅌ, ㅂㅃㅍ, ㅅㅆ, ㅈㅉㅊ)만 하나 차이로 본다. 그 밖이면 다른 말이다("부디"는 부이가 아니다).
+  function jamoGap(a, b) {
+    if (a.length !== b.length) return Infinity;
+    const kin = [[0, 1, 15], [3, 4, 16], [7, 8, 17], [9, 10], [12, 13, 14]];
+    let n = 0;
+    for (let i = 0; i < a.length; i++) {
+      const x = jamoOf(a[i]);
+      const y = jamoOf(b[i]);
+      if (!x || !y) return Infinity;
+      if (x[0] !== y[0] && !kin.some((k) => k.includes(x[0]) && k.includes(y[0]))) return Infinity;
+      for (let k = 0; k < 3; k++) if (x[k] !== y[k]) n++;
+    }
+    return n;
+  }
+  // 이름 뒤에 붙을 수 있는 말. "와, 과"는 넣지 않는다("부인과", "부위와"처럼 다른 낱말이 걸린다).
+  const NAME_TAIL = "(?:야|아|이|가|은|는|도|님|씨|씨가|씨는|께|에게|한테|보고|더러|랑|이랑|이야|이가|이는|이도)?";
+  // 글의 첫 낱말이 agents 가운데 한 명의 한글 이름과 자모 하나(세 글자 이상인 이름은 둘)만 다르면 그 짝을 돌려준다.
+  // 사용자가 넣은 별칭과는 견주지 않는다(별칭마다 비슷한 낱말이 새로 걸려 묻는 일이 늘고, 별칭의 별칭이 쌓인다).
+  // 이름 뒤에는 아무것도 없거나 부르는 말·조사만 올 수 있다("미즈야", "미즈가"). "미즈노"는 아니다.
+  // 둘 이상의 에이전트가 똑같이 가까우면 고르지 않는다. skip: 사용자가 아니라고 한 짝("id:말").
+  function nearNameIn(text, agents, skip) {
+    const m = /^[\s"'“‘(\[]*@?([가-힣]{2,})/.exec(String(text ?? "").normalize("NFC"));
+    if (!m) return null;
+    const word = m[1];
+    let best = null;
+    let tie = false;
+    for (const a of agents) {
+      const own = (a.aliases || []).map((n) => String(n).normalize("NFC").toLowerCase());
+      const names = ((a.mention && a.mention.bare) || [String(a.name || "")]).filter((n) => /^[가-힣]{2,6}$/.test(n) && !own.includes(n));
+      for (const name of names) {
+        if (name.length > word.length) continue;
+        const heard = word.slice(0, name.length);
+        const gap = jamoGap(heard, name);
+        if (gap < 1 || gap > (name.length >= 3 ? 2 : 1)) continue;
+        if (!new RegExp(`^${NAME_TAIL}$`).test(word.slice(name.length))) continue;
+        if (skip && skip.includes(`${a.id}:${heard}`)) continue;
+        if (best && gap === best.gap && a.id !== best.agent) tie = true;
+        if (!best || gap < best.gap) {
+          best = { agent: a.id, heard, name, gap };
+          tie = false;
+        }
+      }
+    }
+    return best && !tie ? { agent: best.agent, heard: best.heard, name: best.name, alias: best.heard } : null;
+  }
+  // 인식기가 후보를 여럿 주었고 첫 후보에는 비서 이름이 없는데 다른 후보에는 있으면, 낱말 하나만 다른 경우에 그 짝을 돌려준다.
+  // 이 짝은 소리가 가깝다는 보장이 없다("무슨 일정"과 "뮤즈 일정"). 그래서 글을 고치는 데만 쓰고, 이름과 소리가 가까운 말일 때만 별칭에 넣는다.
+  function altNameIn(r, agents) {
+    const words = (x) => String((x && x.transcript) || "").normalize("NFC").trim().split(/\s+/).map((w) => w.replace(/[.,!?…]+$/, ""));
+    const a = words(r[0]);
+    if (r.length < 2 || mentionsIn(a.join(" "), agents).length) return null;
+    for (let j = 1; j < r.length; j++) {
+      const b = words(r[j]);
+      if (a.length !== b.length) continue;
+      const diff = a.map((w, i) => i).filter((i) => a[i] !== b[i]);
+      if (diff.length !== 1) continue;
+      const heard = a[diff[0]];
+      const name = b[diff[0]];
+      const agent = agents.find((x) => x.id === mentionsIn(name, agents)[0]);
+      if (!agent || heard.length < 2) continue;
+      const near = nearNameIn(heard, [agent]);
+      return { agent: agent.id, heard, name, alias: near ? near.alias : "", whole: true };
+    }
+    return null;
+  }
+  // 글에서 그 말이 있는 자리. 낱말의 첫머리만 보고, 뒤에는 조사만 올 수 있다("미즈노"의 "미즈"를 고치지 않는다). 없으면 -1.
+  // whole이면 낱말 전체가 같아야 한다("무지개" 속의 "무지"를 고치지 않는다). from: 이번에 말한 글이 시작하는 자리(앞에 있던 같은 말을 고치지 않는다).
+  function nearAt(text, near) {
+    const re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(near.heard)}${near.whole ? "" : NAME_TAIL}(?![\\p{L}\\p{N}])`, "gu");
+    re.lastIndex = Math.max(0, (near.from || 0) - 1); // 앞글의 마지막 글자(빈칸일 수 있다)부터 본다
+    const m = re.exec(text);
+    return m ? m.index + m[1].length : -1;
+  }
+  function swapNear(text, near) {
+    const i = nearAt(text, near);
+    return i < 0 ? text : text.slice(0, i) + near.name + text.slice(i + near.heard.length);
   }
 
   // 에이전트가 쓴 본문. 표 모양(| 로 시작하는 줄)은 표로, 나머지는 줄바꿈을 살린 글로 보여 준다.
@@ -1076,6 +1161,7 @@
   function updateTo(room) {
     const row = $("toRow");
     if (!row) return;
+    if (box.room === room.id) drawBar(); // 글이 바뀌면 이름을 고칠지 묻는 줄도 다시 본다
     const text = String(draft(`text:${room.id}`));
     // 글 없이 파일만 보낼 때는 받는 사람이 없다. 업무를 만들지 않고 방에 올려 둔다.
     const only = !text.trim() && (S.attach.get(room.id) || []).length > 0;
@@ -1108,7 +1194,10 @@
   function setText(room, value) {
     const key = `text:${room.id}`;
     if (value) S.drafts.set(key, value);
-    else S.drafts.delete(key);
+    else {
+      S.drafts.delete(key);
+      forgetSpoken(room.id);
+    }
     const ta = textBox(room);
     if (!ta) return;
     ta.value = value;
@@ -1122,16 +1211,45 @@
   // 말이 끝나고 3초가 지나면 저절로 보낸다(설정에서 끌 수 있다). 그 전에 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.
   // 잘못 알아들은 말이 그대로 지시가 되지 않게, 세는 동안 글 칸의 글과 남은 시간을 보여 준다.
   const speechOf = () => window.SpeechRecognition || window.webkitSpeechRecognition || null;
-  // 이 브라우저의 음성 입력이 무엇을 할 수 있는지(설정 화면의 진단 줄). 인식 품질을 높일 방법을 고를 때 본다. 동작은 바꾸지 않는다.
+  // 이 브라우저의 음성 입력이 무엇을 할 수 있는지(설정 화면의 진단 줄). 인식 품질을 높일 방법을 고를 때 본다.
+  // 기기 안에서 한국어를 인식할 수 있는지는 브라우저에 물어봐야 안다(속성이 있다고 되는 것이 아니다). 답은 늦게 오므로, 오면 설정 화면을 다시 그린다.
+  const LOCAL_KO = { available: "됨", downloadable: "언어 파일을 받아야 됨(아직 받지 않음)", downloading: "언어 파일을 받는 중", unavailable: "안 됨", unknown: "확인 못 함" };
+  let localKo = "";
+  let localAsked = false;
+  function askLocal() {
+    const Speech = speechOf();
+    if (localAsked || !Speech) return;
+    localAsked = true;
+    if (typeof Speech.available !== "function") {
+      localKo = "unavailable";
+      return;
+    }
+    let p = null;
+    try {
+      p = Speech.available({ langs: ["ko-KR"], processLocally: true });
+    } catch {
+      // 물어볼 수 없는 브라우저다.
+    }
+    Promise.resolve(p)
+      .then(
+        (v) => (localKo = LOCAL_KO[v] ? v : "unknown"),
+        () => (localKo = "unknown"),
+      )
+      .then(() => S.tab === "settings" && calm(() => render(true)));
+  }
   function speechCaps() {
     const proto = (speechOf() || {}).prototype || {};
     const has = (ok) => (ok ? "됨" : "안 됨");
-    return `이름 힌트 ${has(typeof window.SpeechRecognitionPhrase === "function" && "phrases" in proto)}, 기기 안에서 인식 ${has("processLocally" in proto)}, 후보 여러 개 받기 ${has("maxAlternatives" in proto)}`;
+    askLocal();
+    const local = LOCAL_KO[localKo] || "확인 중";
+    const got = Number(stored("office.voiceAlts", 0)) || 0;
+    return `이름 힌트 ${has(typeof window.SpeechRecognitionPhrase === "function" && "phrases" in proto)}, 기기 안에서 인식 ${local}, 후보 여러 개 받기 ${has("maxAlternatives" in proto)}${got ? ` (마지막 말에서 받은 후보 ${got}개)` : ""}`;
   }
   // base: 이번 듣기를 시작할 때 글 칸에 있던 글. said: 이번 듣기에서 들은 말. drop: 끄면서 뒤에 오는 말은 버리기로 했다.
   // noauto: 내가 끈 것이 아니다(답 읽어 주기, 화면 떠남). 하던 말은 글 칸에 남기되 저절로 보내지 않는다.
   // counted: 이번에 들은 말로 이미 한 번 세기 시작했다. again: 말소리가 들려 세기를 멈췄다(알아들은 말 없이 끝나면 다시 센다).
-  const voice = { rec: null, room: null, want: false, heard: false, base: "", said: "", drop: false, broken: false, noauto: false, counted: false, again: false };
+  // fix: 이번 듣기 도중에 사용자가 고친 이름. 뒤에 오는 결과에도 똑같이 적용한다.
+  const voice = { rec: null, room: null, want: false, heard: false, base: "", said: "", drop: false, broken: false, noauto: false, counted: false, again: false, fix: null };
   const VOICE_ERR = {
     "not-allowed": "마이크 사용이 막혀 있다. 브라우저의 사이트 설정에서 마이크를 허용한다",
     "service-not-allowed": "이 브라우저에서는 음성 인식을 쓸 수 없다. 자판의 마이크를 쓴다",
@@ -1145,12 +1263,82 @@
     if (!y) return x;
     return !x || /\s$/.test(x) ? x + y : `${x} ${y}`;
   }
+  // ---------- 이름 보정 ----------
+  // 말로 넣은 글이 있는 방. 이름 보정은 말로 넣은 글에만 묻는다(손으로 친 글에는 묻지 않는다).
+  const spoken = new Set();
+  // 인식기가 준 다른 후보에 비서 이름이 있었던 짝(방마다 하나). 글 칸을 비우면 잊는다.
+  const altNear = new Map();
+  const NOT_NAME = "office.notName"; // 사용자가 아니라고 한 짝("id:말"). 이 기기에만 남는다
+  function forgetSpoken(roomId) {
+    spoken.delete(roomId);
+    altNear.delete(roomId);
+  }
+  // 아니라고 한 짝. 저장소를 못 쓰는 브라우저에서도 앱을 닫을 때까지는 기억한다.
+  const notNames = new Set();
+  const skipList = () => {
+    const list = stored(NOT_NAME, []);
+    return [...(Array.isArray(list) ? list.filter((x) => typeof x === "string") : []), ...notNames]; // 새것이 뒤다(오래된 것부터 버린다)
+  };
+  // 지금 글 칸의 글에서 고칠지 물을 짝. 이미 누군가를 불렀거나 받는 사람을 직접 골랐으면 묻지 않는다.
+  function nearFor(roomId) {
+    const room = roomOf(roomId);
+    if (!room || !spoken.has(roomId)) return null;
+    const picked = S.picked.get(roomId);
+    if (picked === "all" || (Array.isArray(picked) && picked.length)) return null;
+    const text = String(draft(`text:${roomId}`));
+    if (!text.trim() || mentionsIn(text, S.data.agents).length) return null;
+    const skip = skipList();
+    const on = membersOn(roomId);
+    const alt = altNear.get(roomId);
+    if (alt && on.includes(alt.agent) && nearAt(text, alt) >= 0 && !skip.includes(`${alt.agent}:${alt.heard}`)) return alt;
+    return nearNameIn(text, S.data.agents.filter((a) => on.includes(a.id)), skip);
+  }
+  // 묻는 줄에 답한 뒤: 줄을 걷는다. 이름을 묻느라 미뤄 둔 자동 보내기가 있으면 그때 3초를 센다.
+  // 그사이에 글을 손으로 고쳤거나 화면을 만졌거나 떠났으면 미뤄 둔 것이 지워져 있다(disarm). 그때는 직접 보낸다.
+  function afterNear(room) {
+    if (PREF.autosend && auto.held === room.id && String(draft(`text:${room.id}`)).trim()) arm(room.id);
+    else drawBar();
+  }
+  // "고치기": 글의 그 말을 이름으로 바꾼다. 전체 권한 기기에서는 그 말을 별칭에도 넣어 다음부터는 묻지 않게 한다(겹치는 말은 허브가 거절한다).
+  function acceptNear(near) {
+    const room = roomOf(box.room);
+    if (!room) return;
+    altNear.delete(room.id);
+    const text = String(draft(`text:${room.id}`));
+    if (nearAt(text, near) < 0) return drawBar(); // 그사이에 그 말이 글에서 없어졌다
+    setText(room, swapNear(text, near));
+    if (voice.rec && voice.room === room.id) voice.fix = near; // 듣는 중이면 뒤에 오는 결과가 글을 다시 쓴다. 그때도 고친다
+    const a = agentOf(near.agent);
+    const have = a && Array.isArray(a.aliases) ? a.aliases : null;
+    if (isFull() && have && near.alias && !have.includes(near.alias)) {
+      if (have.length < 10) act(() => post("agent", { id: a.id, aliases: [...have, near.alias] }), `${a.name}의 별칭에 넣었다: ${near.alias}`);
+      else toast(`${a.name}의 별칭이 10개라 더 넣지 못했다. 글만 고쳤다`);
+    }
+    afterNear(room);
+  }
+  // "아니다": 이 짝은 이 기기에서 다시 묻지 않는다. 조사를 뗀 말로 같은 비서를 또 묻지 않게 함께 적는다.
+  function rejectNear(near) {
+    const room = roomOf(box.room);
+    notNames.add(`${near.agent}:${near.heard}`);
+    if (near.alias) notNames.add(`${near.agent}:${near.alias}`);
+    try {
+      localStorage.setItem(NOT_NAME, JSON.stringify([...new Set(skipList())].slice(-50)));
+    } catch {
+      // 저장소를 못 쓰면 앱을 닫을 때까지만 기억한다.
+    }
+    if (!room) return drawBar();
+    altNear.delete(room.id);
+    afterNear(room);
+  }
+
   // 3초 세기. 세는 동안 글 칸 위에 알림 줄이 뜨고 보내기 단추가 뛴다.
   const AUTO_MS = 3000;
-  const auto = { room: null, timer: 0, at: 0 };
+  // held: 비서 이름을 고칠지 묻느라 세기를 미뤄 둔 방. 답하면 그때 센다.
+  const auto = { room: null, timer: 0, at: 0, held: null };
   // later: 알림 줄을 걷는 것은 뒤로 미룬다(화면을 누르는 도중에 줄이 사라지면 그 위의 것들이 내려와 엉뚱한 곳이 눌린다).
   function disarm(later = false) {
     voice.again = false; // 내가 멈춘 것이면 다시 세지 않는다
+    auto.held = null; // 이름을 묻느라 미뤄 둔 것도 같다
     if (!auto.timer) return;
     clearTimeout(auto.timer);
     Object.assign(auto, { room: null, timer: 0 });
@@ -1180,10 +1368,15 @@
   }
   function arm(roomId) {
     clearTimeout(auto.timer);
-    Object.assign(auto, { room: null, timer: 0 });
+    Object.assign(auto, { room: null, timer: 0, held: null });
     if (approvalOpen(roomId)) {
       drawBar();
       return holdAuto();
+    }
+    // 비서 이름을 잘못 받아 적은 것 같으면 세지 않고 고칠지 묻는다(엉뚱한 비서에게 저절로 가지 않게).
+    if (nearFor(roomId)) {
+      auto.held = roomId;
+      return drawBar();
     }
     auto.room = roomId;
     auto.at = Date.now();
@@ -1324,7 +1517,8 @@
     const hold = (e) => e.preventDefault(); // 단추를 눌러도 글 칸의 커서와 자판이 그대로 있게 한다
     const counting = !!auto.timer && auto.room === box.room;
     // 같은 알림 줄이면 다시 만들지 않는다(다시 만들면 줄어드는 막대가 처음부터 다시 줄어든다).
-    const kind = counting ? `count:${auto.at}` : speech.who ? `say:${speech.who}` : "";
+    const near = counting || speech.who ? null : nearFor(box.room); // 읽는 중에는 '그만' 단추가 먼저다. 다 읽으면 묻는다
+    const kind = counting ? `count:${auto.at}` : near ? `near:${near.agent}:${near.heard}:${near.name}` : speech.who ? `say:${speech.who}` : "";
     if (box.bar.dataset.kind !== kind) {
       box.bar.dataset.kind = kind;
       let el = null;
@@ -1333,6 +1527,9 @@
         line.style.animationDelay = `-${Math.max(0, Date.now() - auto.at)}ms`; // 늦게 그려도 남은 시간만큼만 줄어든다
         // 알림 줄 어디를 눌러도 취소된다. 취소하면 듣기도 끈다. 늦게 도착한 말이 다시 세기를 시작하지 않게 한다.
         el = h("div", { class: "vbar count", role: "status", onpointerdown: hold, onmousedown: hold, onclick: () => (disarm(), voice.rec && stopVoice(true)) }, h("span", { class: "text", text: "말이 끝났다. 3초 뒤에 보낸다" }), h("button", { class: "small", type: "button", text: "취소" }), line);
+      } else if (near) {
+        // 비서 이름을 잘못 받아 적은 것 같을 때. 고칠지는 사용자가 정한다. 답하기 전에는 저절로 보내지 않는다.
+        el = h("div", { class: "vbar near", role: "status", onpointerdown: hold, onmousedown: hold }, h("span", { class: "text", text: `'${near.heard}' → ${near.name}?` }), h("button", { class: "small", type: "button", text: "고치기", "aria-label": `고치기: '${near.heard}' → ${near.name}`, onclick: () => acceptNear(near) }), h("button", { class: "small", type: "button", text: "아니다", "aria-label": `아니다: '${near.heard}' 그대로 둔다`, onclick: () => rejectNear(near) }));
       } else if (speech.who) {
         el = h("div", { class: "vbar say", role: "status" }, icon("speaker", "sm"), h("span", { class: "text", text: `${speech.who}의 글을 읽는 중` }), h("button", { class: "small", type: "button", text: "그만", onpointerdown: hold, onmousedown: hold, onclick: stopSpeak }));
       }
@@ -1396,12 +1593,12 @@
     rec.lang = "ko-KR";
     rec.interimResults = true;
     rec.continuous = false; // 한 문장씩 받는다. 길게 듣기는 폰에서 같은 말이 겹쳐 들어오는 일이 있다
-    rec.maxAlternatives = 1;
+    rec.maxAlternatives = 5; // 후보를 여럿 받는다. 다른 후보에 비서 이름이 있으면 고칠지 묻는 데 쓴다(글을 저절로 바꾸지는 않는다)
     const kText = `text:${room.id}`;
-    Object.assign(voice, { rec, room: room.id, want: true, heard: false, base: String(draft(kText)), said: "", drop: false, noauto: false, counted: false, again: false });
+    Object.assign(voice, { rec, room: room.id, want: true, heard: false, base: String(draft(kText)), said: "", drop: false, noauto: false, counted: false, again: false, fix: null });
     // 세는 중에 다시 말소리가 들리면 세기를 멈춘다(말이 글로 바뀌어 오기 전에 3초가 차서 앞 토막만 나가는 일을 막는다).
     rec.onspeechstart = () => {
-      if (voice.rec !== rec || !auto.timer) return;
+      if (voice.rec !== rec || (!auto.timer && !auto.held)) return;
       disarm();
       voice.again = true;
     };
@@ -1415,8 +1612,20 @@
       for (let i = 0; i < e.results.length; i++) {
         const r = e.results[i];
         if (!r || !r[0]) continue;
-        if (r.isFinal) fin = r[0].transcript;
-        else soft += r[0].transcript;
+        if (r.isFinal) {
+          fin = r[0].transcript;
+          // 확정된 말에서 받은 후보의 수를 적어 둔다(설정의 진단 줄). 다른 후보에 비서 이름이 있었으면 기억한다.
+          try {
+            localStorage.setItem("office.voiceAlts", String(r.length));
+          } catch {
+            // 저장소를 못 쓰면 적지 않는다.
+          }
+          const hint = altNameIn(r, S.data.agents);
+          // 같은 듣기에서 말이 길어져 다시 확정됐는데 짝이 없으면, 이번 듣기에서 넣은 짝은 버린다(앞에 한 말의 짝은 둔다).
+          const from = voice.base.length;
+          if (hint) altNear.set(voice.room, { ...hint, from });
+          else if (altNear.has(voice.room) && altNear.get(voice.room).from === from) altNear.delete(voice.room);
+        } else soft += r[0].transcript;
       }
       if (!fin && !soft) return;
       // 확정되지 않은 말이 확정된 말을 이미 담고 있으면(같은 말을 길게 다시 보낸 경우) 긴 쪽만 쓴다.
@@ -1424,7 +1633,10 @@
       if (fin) voice.heard = true;
       const now = roomOf(voice.room);
       if (!now) return;
-      setText(now, joinSpeech(voice.base, voice.said));
+      const heardText = joinSpeech(voice.base, voice.said);
+      setText(now, voice.fix ? swapNear(heardText, voice.fix) : heardText);
+      spoken.add(now.id);
+      drawBar();
       // 말이 한 토막 끝났으면 3초를 세기 시작한다. 이어서 말하면 세던 것을 멈추고, 그 말이 끝나면 다시 센다.
       if (!PREF.autosend) return;
       if (voice.noauto) return disarm(); // 내가 끈 것이 아니다. 끊긴 말을 저절로 보내지 않는다
@@ -1454,7 +1666,7 @@
       // 확정 신호 없이 끝난 말도 끝난 말이다. 이 말로 아직 세지 않았으면 여기서 센다(이미 세다가 내가 멈춘 것은 다시 세지 않는다).
       // 말소리가 들려 세기를 멈췄는데 알아들은 말이 없이 끝났을 때도 다시 센다.
       const tail = !voice.drop && ((!!voice.said.trim() && !voice.counted) || voice.again);
-      Object.assign(voice, { said: "", counted: false, again: false });
+      Object.assign(voice, { said: "", counted: false, again: false, fix: null });
       if (tail && PREF.autosend && !voice.noauto && !auto.timer && roomOf(room.id) && String(draft(kText)).trim()) arm(room.id);
       // 방금 한 문장을 들었으면 이어서 듣는다. 아무 말도 없었으면 끈다(혼자 켜진 채로 남지 않는다).
       if (voice.want && voice.heard && !voice.drop && !document.hidden) {
@@ -1850,6 +2062,7 @@
         if (voice.rec) stopVoice(true); // 손으로 고치기 시작하면 듣기를 멈춘다(말과 글이 섞이지 않게)
         disarm(); // 세던 보내기도 멈춘다. 고친 글은 직접 보낸다
         S.drafts.set(kText, e.target.value);
+        if (!e.target.value.trim()) forgetSpoken(id);
         grow(e.target);
         on(updateTo)();
       },
@@ -2591,7 +2804,7 @@
       h("h2", { text: "말로 주고받기" }),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "말이 끝나면 3초 뒤 자동으로 보내기" }), hint("마이크로 말했을 때만 해당한다. 3초를 세는 동안 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.")), prefBtn(PREF.autosend, () => (setPref("autosend", !PREF.autosend), disarm(), render(true)))),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "답 읽어 주기" }), hint("열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다. 진행 글과 긴 본문은 읽지 않는다. 승인과 거절은 화면에서만 한다.")), prefBtn(PREF.speak, () => toggleSpeak(null))),
-      h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "음성 입력 진단" }), hint(speechOf() ? `이 기기: ${speechCaps()}. 음성이 비서의 이름을 다르게 받아 적으면 관제 탭의 별칭에 그 말을 넣는다.` : "이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."))),
+      h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "음성 입력 진단" }), hint(speechOf() ? `이 기기: ${speechCaps()}. 말로 넣은 글의 첫 낱말이 비서 이름과 비슷하면 글 칸 위에 고칠지 묻는 줄이 뜬다. 전체 권한 기기에서는 고친 말이 별칭에도 들어간다(비서마다 10개까지). 직접 넣으려면 관제 탭의 별칭을 쓴다.` : "이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."))),
       synth() ? null : hint("이 브라우저는 글을 소리로 읽어 주지 못한다."),
       hint("이 설정은 이 기기에만 적용된다. 비서와 직접 통화한 내용은 그 비서의 앱이 끝난 뒤에 대화에 남긴다."),
     );
@@ -2793,7 +3006,7 @@
     $("chat").hidden = !room;
     $("page").hidden = S.tab === "chat";
     if (voice.rec && (!room || room.id !== voice.room)) stopVoice(true);
-    if (auto.timer && (!room || room.id !== auto.room)) disarm(); // 방을 떠나면 세던 보내기를 멈춘다
+    if ((auto.timer && (!room || room.id !== auto.room)) || (auto.held && (!room || room.id !== auto.held))) disarm(); // 방을 떠나면 세던 보내기를 멈춘다
     if (!room) speech.room = null; // 대화를 떠났다. 돌아왔을 때 그사이에 온 글은 읽지 않는다
     if (speech.left && speech.from && (!room || room.id !== speech.from)) stopSpeak(); // 방을 옮기면 앞 방의 글을 읽던 소리도 멈춘다
     if (S.tab === "chat") {
@@ -2871,7 +3084,7 @@
       type,
       (e) => {
         // 말소리가 들려 세기를 잠시 멈춘 동안(voice.again)에도 같다. 이때 화면을 만지면 다시 세지 않는다.
-        if (!auto.timer && !voice.again) return;
+        if (!auto.timer && !auto.held && !voice.again) return;
         const t = e.target;
         if (t && t.closest && (t.closest(".vbar") || t.closest("button.send"))) return;
         if (type === "keydown" && ((e.key === "Enter" && t === box.ta) || ["Shift", "Control", "Alt", "Meta"].includes(e.key))) return;

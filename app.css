@@ -1,7 +1,7 @@
 /* AI Office 웹앱. 밝고 따뜻한 채팅방 화면. 바깥 글꼴은 쓰지 않는다. 그림은 앱 아이콘, 에이전트 프로필 그림(avatars/), 방에 올린 파일의 미리 보기뿐이다. */
 :root {
   color-scheme: light;
-  --app-version: "0.4.2"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
+  --app-version: "0.4.3"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
   --paper: #fffdf8; --bg: #f7f2ea; --sky: #dcebf6; --sky-ink: #47607a;
   --card: #ffffff; --ink: #2b2622; --sub: #6b6158; --line: #ece4d8; --soft: #f5efe6;
   --me: #ffe266; --sun: #ffd43b; --sun-deep: #e9a800; --sun-soft: #fff4c7;

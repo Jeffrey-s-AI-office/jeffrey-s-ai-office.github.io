@@ -16,7 +16,7 @@
   const FINE = matchMedia("(pointer: fine)");
   // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
   // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
-  const APP_VERSION = "0.4.2";
+  const APP_VERSION = "0.4.3";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -617,8 +617,8 @@
     for (const n of S.notes) {
       if (n.room !== roomId) continue;
       if (n.kind === "system") items.push({ type: "sys", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, text: n.body });
-      // 글 없이 파일만 올린 것. 내 쪽 말풍선 자리에 파일을 보인다.
-      else if (n.kind === "file") items.push({ type: "files", key: `n:${n.id}`, at: n.at, author: "owner", side: "me", n });
+      // 글 없이 파일만 올린 것. 내가 올렸으면 내 쪽, 비서가 올린 긴 답이면 그 비서 쪽에 보인다.
+      else if (n.kind === "file") items.push({ type: "files", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: n.author === "owner" ? "me" : "them", n });
       else items.push({ type: n.kind === "say" ? "say" : "prog", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: "them", n });
     }
     for (const a of S.asks) {
@@ -654,7 +654,7 @@
       case "say":
         return `${nameOf(it.n.author)}: ${one(it.n.body)}`;
       case "files":
-        return `나: ${one(it.n.body)}`;
+        return `${it.n.author === "owner" ? "나" : nameOf(it.n.author)}: ${one(it.n.body)}`;
       case "ask":
         return `${nameOf(it.a.agent)}: [${it.a.kind === "approval" ? "승인 요청" : "질문"}] ${one(it.a.question)}`;
       case "answer":

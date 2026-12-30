@@ -14,6 +14,9 @@
   // 폭만 본다. 자판이 올라와 높이가 줄어도 배치는 바뀌지 않는다.
   const WIDE = matchMedia("(min-width: 640px)");
   const FINE = matchMedia("(pointer: fine)");
+  // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
+  // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
+  const APP_VERSION = "0.4.1-2";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -2340,21 +2343,21 @@
         { class: "scroll" },
         h(
           "table",
-          { class: "wide" },
-          h("tr", {}, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", ...(tuned ? ["별칭", "주기 확인"] : []), "전체 스위치"].map((t) => h("th", { text: t }))),
+          { class: "wide cards" },
+          h("tr", { class: "head" }, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", ...(tuned ? ["별칭", "주기 확인"] : []), "전체 스위치"].map((t) => h("th", { text: t }))),
           d.agents.map((a) =>
             h(
               "tr",
               {},
-              h("td", { text: a.name }),
-              h("td", {}, h("span", { class: `tag ${STATE_DOT[a.state] || ""}`.trim(), text: a.state })),
-              h("td", { class: "num", text: a.last_seen_age_sec === null ? "-" : `${span(a.last_seen_age_sec)} 전` }),
-              h("td", { class: "num", text: a.checks_last_hour === undefined ? "-" : `${a.checks_last_hour}회` }),
-              h("td", { class: "num", text: a.tasks_today === undefined ? "-" : `${a.tasks_today}${a.daily_cap ? ` / ${a.daily_cap}` : ""}건` }),
-              h("td", { class: "num" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 스킬 목록 보기·고치기`, text: `${(a.skills || []).length}개`, onclick: () => openSheet({ type: "skilledit", agent: a.id, free: true }) }) : `${(a.skills || []).length}개`),
-              tuned ? h("td", { class: "num" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 별칭 보기·고치기`, "aria-label": `${a.name}의 별칭 ${(a.aliases || []).length}개, 보기·고치기`, text: (a.aliases || []).length ? `${a.aliases.length}개` : "없음", onclick: () => openSheet({ type: "aliasedit", agent: a.id, free: true }) }) : `${(a.aliases || []).length}개`) : null,
-              tuned ? h("td", {}, toggle(!!a.watch, () => act(() => post("agent", { id: a.id, watch: !a.watch }), `${a.name}: 주기 확인을 ${a.watch ? "껐다" : "켰다"}`), "끔", `${a.name} 주기 확인`)) : null,
-              h("td", {}, toggle(a.enabled, () => confirm(`${a.name}: 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`), "끔", `${a.name} 전체 스위치`)),
+              h("td", { class: "name", text: a.name }),
+              h("td", { class: "side", "data-label": "상태" }, h("span", { class: `tag ${STATE_DOT[a.state] || ""}`.trim(), text: a.state })),
+              h("td", { class: "num full", "data-label": "마지막 확인", text: a.last_seen_age_sec === null ? "-" : `${span(a.last_seen_age_sec)} 전` }),
+              h("td", { class: "num", "data-label": "1시간 확인", text: a.checks_last_hour === undefined ? "-" : `${a.checks_last_hour}회` }),
+              h("td", { class: "num", "data-label": "오늘 업무", text: a.tasks_today === undefined ? "-" : `${a.tasks_today}${a.daily_cap ? ` / ${a.daily_cap}` : ""}건` }),
+              h("td", { class: "num", "data-label": "스킬" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 스킬 목록 보기·고치기`, text: `${(a.skills || []).length}개`, onclick: () => openSheet({ type: "skilledit", agent: a.id, free: true }) }) : `${(a.skills || []).length}개`),
+              tuned ? h("td", { class: "num", "data-label": "별칭" }, isFull() ? h("button", { class: "small", type: "button", title: `${a.name}의 별칭 보기·고치기`, "aria-label": `${a.name}의 별칭 ${(a.aliases || []).length}개, 보기·고치기`, text: (a.aliases || []).length ? `${a.aliases.length}개` : "없음", onclick: () => openSheet({ type: "aliasedit", agent: a.id, free: true }) }) : `${(a.aliases || []).length}개`) : null,
+              tuned ? h("td", { "data-label": "주기 확인" }, toggle(!!a.watch, () => act(() => post("agent", { id: a.id, watch: !a.watch }), `${a.name}: 주기 확인을 ${a.watch ? "껐다" : "켰다"}`), "끔", `${a.name} 주기 확인`)) : null,
+              h("td", { "data-label": "전체 스위치" }, toggle(a.enabled, () => confirm(`${a.name}: 모든 방에서 ${a.enabled ? "끌까" : "켤까"}?`) && act(() => post("agent", { id: a.id, enabled: !a.enabled }), `${a.name}: ${a.enabled ? "껐다" : "켰다"}`), "끔", `${a.name} 전체 스위치`)),
             ),
           ),
         ),
@@ -2491,6 +2494,74 @@
     }
   }
 
+  // 화면 파일을 서버에서 다시 받아 연다. 설치한 웹앱에는 새로 고침 단추가 없어서 둔다.
+  // 브라우저가 쥐고 있는 파일(10분)을 건너뛰도록 네 파일을 본문까지 새로 받은 뒤에 다시 연다.
+  // 받지 못하면 다시 열지 않고 지금 화면을 둔다. 다시 열기는 문서를 서버에 확인하므로, 닿지 않는 채로 열면 브라우저의 오류 화면이 뜬다.
+  // (Chromium 계열은 새로 받기에 실패하면 쥐고 있던 파일도 잃을 수 있다.)
+  // 다시 열면 화면에만 있던 것(방금 만든 열쇠, 연결 코드, 보내지 않은 글과 붙여 둔 파일)이 사라진다. 있으면 먼저 묻는다.
+  // 제한 시간은 직접 잰다(AbortSignal.timeout이 없는 브라우저에서도 끊기게). 하나라도 받지 못하면 나머지 요청도 끊는다.
+  const REFRESH_WAIT_MS = 10000;
+  let refreshing = false;
+  const unsaved = () => {
+    const out = [];
+    if (S.minted) out.push("방금 만든 열쇠");
+    if (S.pair) out.push("연결 코드");
+    // 글 칸(text:), 확인 카드의 답(ask:), 배정 글(assign:), 방 지침(guide:)에 쓰다 만 글. 방 지침은 저장된 것과 다를 때만 센다.
+    const typed = ([k, v]) => {
+      const key = String(k);
+      const val = typeof v === "string" ? v.trim() : "";
+      if (!val) return false;
+      if (key.startsWith("guide:")) return val !== String((roomOf(key.slice(6)) || {}).guide || "").trim();
+      return /^(text|ask|assign):/.test(key);
+    };
+    if ([...S.drafts].some(typed)) out.push("보내지 않은 글");
+    if ([...S.attach.values()].some((list) => list && list.length)) out.push("붙여 둔 파일");
+    return out;
+  };
+  const askLose = (what) => confirm(`다시 열면 사라지는 것이 있다: ${what.join(", ")}.\n그래도 화면을 새로 받을까?`);
+  async function refreshApp() {
+    if (refreshing) return;
+    // 단추를 눌러 허브의 답을 기다리는 중이거나 메시지를 보내는 중이면 시작하지 않는다.
+    // (답을 받기 전에 다시 열면 새 열쇠를 볼 수 없고, 보내던 글은 글 칸에도 대화에도 남지 않는다.)
+    if (acting.size || sending) return toast("방금 누른 것을 처리하는 중이다. 끝난 뒤에 다시 누른다");
+    const before = unsaved();
+    if (before.length && !askLose(before)) return;
+    refreshing = true;
+    toast("화면을 새로 받는 중이다");
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), REFRESH_WAIT_MS);
+    try {
+      await Promise.all(
+        ["./", "app.js", "app.css", "config.js"].map(async (u) => {
+          const r = await fetch(u, { cache: "reload", signal: ctl.signal });
+          if (!r.ok) throw new Error(u);
+          await r.arrayBuffer();
+        }),
+      );
+    } catch {
+      ctl.abort();
+      refreshing = false;
+      return toast("화면 파일을 받지 못했다. 인터넷 연결을 확인하고 다시 누른다", true);
+    } finally {
+      clearTimeout(timer);
+    }
+    // 받는 사이에 처리 중인 일이나 사라질 것이 새로 생겼으면 다시 묻거나 멈춘다. 받은 파일은 다음에 열 때 쓰인다.
+    const added = unsaved().filter((x) => !before.includes(x));
+    if (acting.size || sending || (added.length && !askLose(added))) {
+      refreshing = false;
+      return toast("화면 파일은 받아 두었다. 하던 일을 마친 뒤 다시 누른다");
+    }
+    try {
+      sessionStorage.setItem("office.fresh", "1");
+    } catch {
+      // 저장소를 못 쓰면 알리는 말 없이 다시 연다.
+    }
+    location.reload();
+  }
+  // 꾸밈 파일(app.css)의 판. 화면 버전은 app.js의 것이라, 꾸밈 파일만 예전 것이면 여기서 드러난다.
+  const cssVersion = () => getComputedStyle(document.documentElement).getPropertyValue("--app-version").trim().replace(/^["']|["']$/g, "");
+  const sameVersion = () => cssVersion() === APP_VERSION;
+
   function viewSettings() {
     const me = S.data.me;
     const left = me.expires_at ? Math.max(0, (Date.parse(me.expires_at) - Date.now()) / 1000) : null;
@@ -2500,8 +2571,9 @@
       h("h2", { text: "이 기기" }),
       h("p", { text: `${me.name} · ${me.role === "full" ? "전체 권한" : "제한 기기"}${left === null ? "" : ` · ${span(left)} 뒤 연결이 끊긴다`}` }),
       me.role === "full" ? null : hint("제한 기기에서는 보기, 메시지 보내기, 답하기, 내보내기가 된다. 스위치, 초대, 방 지침, 열쇠, 기기 관리는 폰이나 집 PC에서 한다."),
-      hint(`허브 버전 ${S.data.version || "-"}`),
-      h("div", { class: "row" }, h("button", { class: "danger", text: "이 기기 연결 끊기", onclick: () => confirm("이 기기의 연결을 끊을까? 다시 쓰려면 연결 코드가 필요하다.") && post("device-revoke", { self: true }).then(() => disconnect("이 기기의 연결을 끊었다"), (e) => toast(e.message, true)) })),
+      hint(`화면 버전 ${APP_VERSION} · 허브 버전 ${S.data.version || "-"}`),
+      sameVersion() ? null : hint(`화면 파일의 판이 서로 다르다(꾸밈 파일: ${cssVersion() || "예전 판"}). '화면 새로 받기'를 누른다.`),
+      h("div", { class: "row" }, h("button", { type: "button", text: "화면 새로 받기", title: "웹앱 화면 파일을 서버에서 다시 받는다", onclick: refreshApp }), h("button", { class: "danger", text: "이 기기 연결 끊기", onclick: () => confirm("이 기기의 연결을 끊을까? 다시 쓰려면 연결 코드가 필요하다.") && post("device-revoke", { self: true }).then(() => disconnect("이 기기의 연결을 끊었다"), (e) => toast(e.message, true)) })),
     );
     const push = h("section", {}, h("h2", { text: "알림" }), hint("승인 요청, 질문, 완료, 에이전트의 말, 끊김을 알림으로 받는다. 알림 신호에는 내용이 실리지 않고, 내용은 이 기기가 허브에서 읽는다."), h("div", { class: "row" }, h("button", { class: "primary", text: "이 기기에서 알림 켜기", onclick: enablePush }), h("button", { text: "시험 알림 보내기", onclick: () => act(() => post("push-test", {}), (r) => `알림을 ${r.sent}곳에 보냈다`) })));
     const exp = h(
@@ -2519,7 +2591,7 @@
       h("h2", { text: "말로 주고받기" }),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "말이 끝나면 3초 뒤 자동으로 보내기" }), hint("마이크로 말했을 때만 해당한다. 3초를 세는 동안 보내기 단추를 누르면 바로 보내고, 취소를 누르거나 글을 고치면 보내지 않는다.")), prefBtn(PREF.autosend, () => (setPref("autosend", !PREF.autosend), disarm(), render(true)))),
       h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "답 읽어 주기" }), hint("열어 둔 방에 새로 온 답의 요약, 비서의 말, 질문과 승인 요청을 소리로 읽는다. 진행 글과 긴 본문은 읽지 않는다. 승인과 거절은 화면에서만 한다.")), prefBtn(PREF.speak, () => toggleSpeak(null))),
-      speechOf() ? hint(`음성 입력 진단(이 기기): ${speechCaps()}. 음성이 비서의 이름을 다르게 받아 적으면 관제 탭의 별칭에 그 말을 넣는다.`) : hint("이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."),
+      h("div", { class: "setrow" }, h("div", { class: "grow" }, h("div", { class: "who", text: "음성 입력 진단" }), hint(speechOf() ? `이 기기: ${speechCaps()}. 음성이 비서의 이름을 다르게 받아 적으면 관제 탭의 별칭에 그 말을 넣는다.` : "이 브라우저는 음성 입력을 지원하지 않는다. 자판의 마이크를 쓴다."))),
       synth() ? null : hint("이 브라우저는 글을 소리로 읽어 주지 못한다."),
       hint("이 설정은 이 기기에만 적용된다. 비서와 직접 통화한 내용은 그 비서의 앱이 끝난 뒤에 대화에 남긴다."),
     );
@@ -2553,9 +2625,9 @@
         { class: "scroll" },
         h(
           "table",
-          { class: "wide" },
-          h("tr", {}, ["기기", "권한", "상태", "마지막 사용", ""].map((t) => h("th", { text: t }))),
-          S.devices.map((d) => h("tr", {}, h("td", { text: d.name + (d.me ? " (이 기기)" : "") }), h("td", { text: d.role === "full" ? "전체" : "제한" }), h("td", { text: d.revoked ? "끊음" : d.expired ? "만료" : d.expires_at ? `${when(d.expires_at)}까지` : "연결됨" }), h("td", { text: when(d.last_seen_at) || "-" }), h("td", {}, d.revoked || d.expired || d.me ? null : h("button", { class: "small danger", text: "끊기", onclick: () => confirm(`${d.name}의 연결을 끊을까?`) && act(() => post("device-revoke", { id: d.id }), "끊었다") })))),
+          { class: "wide cards one" },
+          h("tr", { class: "head" }, ["기기", "권한", "상태", "마지막 사용", ""].map((t) => h("th", { text: t }))),
+          S.devices.map((d) => h("tr", {}, h("td", { class: "name", text: d.name + (d.me ? " (이 기기)" : "") }), h("td", { "data-label": "권한", text: d.role === "full" ? "전체" : "제한" }), h("td", { "data-label": "상태", text: d.revoked ? "끊음" : d.expired ? "만료" : d.expires_at ? `${when(d.expires_at)}까지` : "연결됨" }), h("td", { "data-label": "마지막 사용", text: when(d.last_seen_at) || "-" }), h("td", { class: "act" }, d.revoked || d.expired || d.me ? null : h("button", { class: "small danger", text: "끊기", onclick: () => confirm(`${d.name}의 연결을 끊을까?`) && act(() => post("device-revoke", { id: d.id }), "끊었다") })))),
         ),
       ),
       h("h3", { text: "새 기기 붙이기" }),
@@ -2900,6 +2972,16 @@
       }
     }, idle >= 6 ? 15000 : 5000);
   loop();
+  // 설정 탭의 '화면 새로 받기'로 다시 열었으면 받은 화면의 판을 알린다.
+  try {
+    if (sessionStorage.getItem("office.fresh")) {
+      sessionStorage.removeItem("office.fresh");
+      if (sameVersion()) toast("화면을 새로 받았다 (화면 버전 " + APP_VERSION + ")");
+      else toast("화면 파일의 판이 서로 다르다. 잠시 뒤 '화면 새로 받기'를 다시 누른다", true);
+    }
+  } catch {
+    // 저장소를 못 쓰는 브라우저다. 알리지 않는다.
+  }
   // 작업 중 표시의 시간은 조회와 따로 15초마다 고친다.
   setInterval(() => {
     const room = !document.hidden && S.data && S.tab === "chat" ? roomOf(S.room) : null;

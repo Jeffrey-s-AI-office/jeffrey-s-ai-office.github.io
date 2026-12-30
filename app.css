@@ -1,6 +1,7 @@
 /* AI Office 웹앱. 밝고 따뜻한 채팅방 화면. 바깥 글꼴은 쓰지 않는다. 그림은 앱 아이콘, 에이전트 프로필 그림(avatars/), 방에 올린 파일의 미리 보기뿐이다. */
 :root {
   color-scheme: light;
+  --app-version: "0.4.1-2"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
   --paper: #fffdf8; --bg: #f7f2ea; --sky: #dcebf6; --sky-ink: #47607a;
   --card: #ffffff; --ink: #2b2622; --sub: #6b6158; --line: #ece4d8; --soft: #f5efe6;
   --me: #ffe266; --sun: #ffd43b; --sun-deep: #e9a800; --sun-soft: #fff4c7;
@@ -93,6 +94,22 @@ th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; vert
 th { background: var(--soft); white-space: nowrap; }
 table.wide { width: 100%; }
 td.num { text-align: right; white-space: nowrap; }
+/* 좁은 화면(폰, 접은 폴드, 펼친 폴드)에서는 표의 줄을 카드로 바꾼다. 옆으로 밀지 않아도 모든 칸이 보인다. 칸 이름은 data-label에서 읽는다. */
+/* 카드 한 장은 여섯 칸 격자다. 이름 4칸 + 옆 칸(side) 2칸, 보통 칸은 3칸(한 줄에 둘), full과 one은 한 줄을 다 쓴다. */
+@media (max-width: 899px) {
+  table.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 8px; width: 100%; }
+  table.cards tr { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px 10px; align-content: start; padding: 11px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); }
+  table.cards tr.head { display: none; }
+  table.cards td { grid-column: span 3; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; border: 0; padding: 0; text-align: right; white-space: normal; }
+  table.cards td::before { content: attr(data-label); color: var(--sub); font-size: 12px; flex: none; }
+  table.cards td.num { white-space: nowrap; }
+  table.cards td.name { grid-column: span 4; text-align: left; font-weight: 700; font-size: 14.5px; overflow-wrap: anywhere; }
+  table.cards td.side { grid-column: span 2; justify-content: flex-end; }
+  table.cards td.full, table.cards.one td { grid-column: 1 / -1; }
+  table.cards td.act { justify-content: flex-end; }
+  table.cards td.name::before, table.cards td.side::before, table.cards td.act::before { content: none; }
+  table.cards td:empty { display: none; }
+}
 .empty { color: var(--sub); text-align: center; padding: 28px 12px; }
 .code { font: 700 30px/1.2 ui-monospace, Consolas, monospace; letter-spacing: 7px; margin-top: 10px; }
 

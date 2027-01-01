@@ -1,7 +1,7 @@
 /* AI Office 웹앱. 밝고 따뜻한 채팅방 화면. 바깥 글꼴은 쓰지 않는다. 그림은 앱 아이콘, 에이전트 프로필 그림(avatars/), 방에 올린 파일의 미리 보기뿐이다. */
 :root {
   color-scheme: light;
-  --app-version: "0.4.3"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
+  --app-version: "0.5.0"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
   --paper: #fffdf8; --bg: #f7f2ea; --sky: #dcebf6; --sky-ink: #47607a;
   --card: #ffffff; --ink: #2b2622; --sub: #6b6158; --line: #ece4d8; --soft: #f5efe6;
   --me: #ffe266; --sun: #ffd43b; --sun-deep: #e9a800; --sun-soft: #fff4c7;
@@ -207,8 +207,19 @@ td.num { text-align: right; white-space: nowrap; }
 .msg.cont .bubble { border-top-left-radius: 20px; }
 .msg.me .bubble { background: linear-gradient(165deg, #fff4b4 0%, #ffe36d 100%); border-radius: 20px; border-top-right-radius: 7px; box-shadow: var(--me-shadow); }
 .msg.me.cont .bubble { border-top-right-radius: 20px; }
-button.bubble { cursor: pointer; }
-button.bubble:hover:not(:disabled) { filter: brightness(.985); }
+/* 누르면 복사되는 말풍선 */
+.bubble.tap { cursor: pointer; }
+.bubble.tap:hover { filter: brightness(.988); }
+.bubble.tap:active { filter: brightness(.96); }
+.bubble.tap:focus-visible { outline: 2px solid var(--sun-deep); outline-offset: 2px; }
+/* 비서끼리 주고받는 글: 굵은 결론, 요점, 접힌 본문 */
+.bubble .title { font-weight: 700; margin: 0 0 4px; white-space: pre-wrap; }
+.bubble ul { margin: 2px 0 4px; padding-left: 18px; white-space: normal; }
+.bubble li > span { white-space: pre-wrap; }
+.title.clamp, ul.clamp li > span { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+.title.clamp { -webkit-line-clamp: 3; }
+ul.clamp li > span { -webkit-line-clamp: 2; }
+.bubble > .more { display: block; margin: 0; padding: 7px 0 3px; white-space: normal; }
 .bubble p:last-child { margin-bottom: 0; }
 .bubble .label { font-size: 12px; color: var(--sub); font-weight: 600; margin-bottom: 3px; display: flex; gap: 5px; align-items: center; flex-wrap: wrap; white-space: normal; }
 /* 진행 글: 말풍선보다 가벼운 상태 줄 */
@@ -223,9 +234,68 @@ button.bubble:hover:not(:disabled) { filter: brightness(.985); }
 .cardhead .done .ic { width: 16px; height: 16px; padding: 3px; border-radius: 50%; background: var(--ok); color: #fff; stroke-width: 3.4; }
 .cardhead .what { flex: 1; min-width: 0; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cardhead .id { color: var(--sub); flex: none; font-variant-numeric: tabular-nums; }
-.bubble.card .title { font-weight: 700; margin-top: 0; margin-bottom: 4px; white-space: pre-wrap; font-size: 15.5px; }
+.bubble.card .title { font-size: 15.5px; }
+.bubble.card > .title, .bubble.card > ul, .bubble.card > .more { margin-left: 14px; margin-right: 14px; }
 .bubble.card ul { margin-top: 2px; margin-bottom: 6px; padding-left: 18px; }
 .bubble.card .foot { font-size: 12px; color: var(--sub); margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+/* 토론: 최종안과 결론은 다른 글보다 눈에 띄게, 표는 작게 */
+.bubble.final { box-shadow: inset 0 0 0 1.5px #f2c125, var(--bubble-shadow); }
+.bubble.final.old { box-shadow: var(--bubble-shadow); opacity: .78; }
+.bubble.vote { padding: 7px 12px; font-size: 14px; }
+.bubble.vote .label:last-child { margin-bottom: 0; }
+.bubble button.quoteline { display: block; width: 100%; text-align: left; background: none; border-width: 0 0 0 3px; border-radius: 0; box-shadow: none; padding: 1px 0 1px 8px; }
+.msg.whole { flex-direction: column; align-items: center; gap: 3px; margin: 12px 0 8px; }
+.msg.whole > .bubble { width: min(100%, 620px); border-radius: 20px; }
+.bubble.card.verdict { box-shadow: 0 0 0 2px var(--ok), 0 10px 26px -10px rgba(30, 90, 60, .38); }
+.bubble.card.verdict.open { box-shadow: 0 0 0 2px var(--off), var(--bubble-shadow); }
+.bubble.card.verdict.open > .cardhead { background: var(--soft); border-bottom-color: var(--line); }
+.bubble.card.verdict.open .done { color: var(--sub); }
+.bubble.card.verdict.open .done .ic { background: var(--sub); }
+.bubble.card.verdict .done .ic { stroke-width: 2.2; padding: 2px; width: 20px; height: 20px; border-radius: 7px; }
+.bubble.card.verdict .title { font-size: 17px; line-height: 1.45; }
+.votes { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; margin-bottom: 6px; }
+.against { background: #fdf4f3; border-radius: 12px; padding: 8px 11px; margin-top: 6px; margin-bottom: 8px; font-size: 13.5px; }
+.against.plain { background: var(--soft); }
+.against b { font-size: 12px; color: var(--sub); }
+.against p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.against .tag { white-space: normal; }
+.cand { border: 1px solid var(--line); border-radius: 14px; padding: 9px 12px 11px; margin-top: 8px; background: var(--card); }
+.cand .label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--sub); margin-bottom: 4px; }
+.cand .label b { color: var(--ink); }
+.cand .title, .pickbox .title { font-weight: 700; margin: 0 0 4px; white-space: pre-wrap; }
+.cand ul { margin: 2px 0 4px; padding-left: 18px; }
+.cand .more { display: block; padding: 7px 0; margin: 0; }
+.bubble.ask.pick { border-color: #f2c125; }
+/* 대화 위쪽의 토론 띠 */
+/* 토론이 여럿이면 띠 안에서 넘긴다. 자판이 올라온 폰에서도 대화가 보여야 한다. */
+#chatTalk { background: rgba(255, 253, 248, .95); border-bottom: 1px solid var(--line); max-height: 30%; overflow-y: auto; overscroll-behavior: contain; flex: none; }
+.talkrow { display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 14px; }
+.talkrow + .talkrow { border-top: 1px solid var(--line); }
+.talkrow.pick { background: var(--sun-soft); }
+.talkbtn { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; border: 0; background: none; box-shadow: none; padding: 2px 0; border-radius: 8px; text-align: left; color: inherit; }
+.talkbtn .ic { color: #8a6100; flex: none; }
+.talkbtn .mid { flex: 1; min-width: 0; }
+.talkbtn .top { display: flex; gap: 7px; align-items: baseline; font-size: 13.5px; min-width: 0; }
+.talkbtn .top b { white-space: nowrap; flex: none; }
+.talkbtn .what { color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.talkbtn .sub { display: block; font-size: 12.5px; color: var(--sub); overflow-wrap: anywhere; }
+.talkrow > button.small { flex: none; }
+/* 토론 시작 창과 자세히 보기 */
+.field { display: block; margin: 10px 0 0; }
+.field > span { display: block; font-size: 12.5px; font-weight: 600; color: var(--sub); margin-bottom: 4px; }
+.seg { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+#sheet .row + .hint { margin-top: 8px; }
+.steps { display: flex; gap: 5px; list-style: none; margin: 10px 0 6px; padding: 0; }
+.steps li { flex: 1; text-align: center; font-size: 12px; padding: 5px 2px; border-radius: 9px; background: var(--soft); color: var(--sub); }
+.steps li.past { background: #e5f5ed; color: var(--ok-ink); }
+.steps li.now { background: linear-gradient(180deg, #ffe46f, #ffd034); color: #3a2f00; font-weight: 700; }
+#sheet .pbody .hint { white-space: pre-line; }
+/* 승인 카드의 대상·내용·버전 */
+.spec { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 10px; margin: 0 0 10px; padding: 9px 11px; background: var(--soft); border-radius: 12px; font-size: 13.5px; }
+.spec dt { color: var(--sub); font-weight: 600; }
+.spec dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.spec dd.long { max-height: 220px; overflow-y: auto; }
+.spec dd.none { color: var(--bad-ink); font-weight: 600; }
 /* 질문·승인 카드: 머리띠 색으로 종류를 가른다(질문은 주황, 승인 요청은 빨강, 끝난 카드는 회색) */
 .bubble.ask { white-space: normal; border: 1px solid #f3d2a6; padding: 11px 13px 12px; width: min(100%, 480px); overflow: hidden; }
 .bubble.ask > .label:first-child { margin: -11px -13px 10px; padding: 8px 13px; background: linear-gradient(180deg, #fff8ec, #fff1dc); border-bottom: 1px solid #f6e2c4; }
@@ -237,7 +307,7 @@ button.bubble:hover:not(:disabled) { filter: brightness(.985); }
 .quoteline { border-left: 3px solid rgba(0, 0, 0, .18); padding-left: 8px; margin-bottom: 5px; font-size: 12.5px; color: rgba(40, 30, 10, .72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
 .to { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 .msg:not(.me) .to { justify-content: flex-start; }
-.to .chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: rgba(255, 255, 255, .72); color: #3f4f5e; white-space: nowrap; }
+.to .chip { font-size: 12px; line-height: 1.3; min-height: 28px; padding: 4px 11px; border: 0; box-shadow: inset 0 0 0 1px rgba(60, 75, 95, .1); border-radius: 999px; background: rgba(255, 255, 255, .78); color: #3f4f5e; white-space: nowrap; }
 .to .chip.ok { color: var(--ok-ink); } .to .chip.run { color: #1d62b8; font-weight: 600; } .to .chip.bad { color: var(--bad-ink); } .to .chip.off { color: var(--sub); text-decoration: line-through; }
 .more { background: none; border: 0; box-shadow: none; color: var(--link); padding: 8px 4px; margin: -4px 0; font-size: 13px; }
 .float { position: relative; height: 0; flex: none; z-index: 3; }
@@ -378,6 +448,9 @@ ul.facts { margin: 4px 0 6px; padding-left: 18px; }
 #sheet .phead h2 { flex: 1; min-width: 0; margin: 0; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #sheet .pbody { overflow-y: auto; padding: 4px 18px 18px; }
 @media (min-width: 640px) { #sheet { align-items: center; } #sheet .panel { border-radius: 22px; } }
+/* 글 복사 창. 글을 길게 눌러 구간을 고를 수 있다 */
+.copyrow { margin: 0 0 10px; position: sticky; top: -4px; padding: 4px 0; background: var(--paper); z-index: 1; }
+.copybox { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; line-height: 1.6; }
 .opt { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 8px; border: 0; border-radius: 14px; background: none; box-shadow: none; text-align: left; }
 .opt:hover { background: var(--soft); }
 .opt.on { background: var(--sun-soft); }
@@ -422,6 +495,8 @@ ul.facts { margin: 4px 0 6px; padding-left: 18px; }
 @media (max-height: 480px) {
   #chatHead { padding-top: calc(3px + env(safe-area-inset-top)); padding-bottom: 3px; }
   #chatPin:not(.bad), #chatWork { display: none !important; }
+  .talkrow { padding-top: 2px; padding-bottom: 2px; }
+  .talkbtn .sub { display: none; }
   #chatList { padding-top: 6px; padding-bottom: 4px; }
   #composer { padding-top: 3px; margin-top: 2px; max-height: 64dvh; overflow-y: auto; }
   #tabs { overflow-y: auto; }

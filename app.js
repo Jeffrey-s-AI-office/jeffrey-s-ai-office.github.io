@@ -16,7 +16,7 @@
   const FINE = matchMedia("(pointer: fine)");
   // 이 화면 파일의 판. 설정 탭에 보인다(기기가 예전 화면을 쥐고 있는지 가릴 때 본다). 화면을 고쳐 올릴 때마다 올린다.
   // app.css의 --app-version과 같아야 한다(local/test.mjs가 견준다).
-  const APP_VERSION = "0.5.0";
+  const APP_VERSION = "0.5.1";
   const stored = (key, fallback) => {
     try {
       return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -46,6 +46,7 @@
     drafts: new Map(), // 쓰다 만 글. 화면을 다시 그려도 남는다
     picked: new Map(), // 방마다 직접 고른 받는 사람
     replyTo: new Map(), // 방마다 답장할 메시지 번호
+    filled: new Map(), // 방마다 '이것으로 일 시키기'가 글 칸에 채운 글
     urgent: new Map(),
     grade: new Map(),
     plus: false,
@@ -238,6 +239,12 @@
   const membersOn = (roomId) => (roomOf(roomId)?.members || []).filter((m) => m.enabled && agentOf(m.agent)?.enabled).map((m) => m.agent);
   // 손님: 업무 방에 들어온 개인 비서, 개인 방에 들어온 회사·수행 에이전트.
   const isGuestOf = (room, a) => (room.kind === "company") === ((a.team || "personal") === "personal");
+  // 들어갈 수 있는 방이 정해진 에이전트(Gemini는 업무 수행방, 배포 점검용 자리는 시험방). 허브가 only로 알려 준다.
+  const canSit = (room, a) => !a.only || a.only.includes(room.id);
+  const onlyRooms = (a) => a.only.map((id) => roomOf(id)?.name || id).join(", ");
+  const onlyText = (a) => `${a.name}: ${onlyRooms(a)}에만 들어간다`;
+  // 숨긴 방에만 있는 자리(배포 점검용)는 목록에 보이지 않는다.
+  const shownAgents = () => S.data.agents.filter((a) => !a.only || a.only.some((id) => roomOf(id) && !roomOf(id).hidden));
   const visibleRooms = () => (S.data ? S.data.rooms.filter((r) => !r.hidden) : []);
   const draft = (key, fallback = "") => (S.drafts.has(key) ? S.drafts.get(key) : fallback);
   const bind = (key) => ({ key, oninput: (e) => S.drafts.set(key, e.target.type === "checkbox" ? e.target.checked : e.target.value) });
@@ -247,7 +254,12 @@
   // 확인 창에 에이전트의 글을 옮겨 적을 때 쓴다. 한 줄로 접고, 글 안의 낫표를 바꿔 인용이 중간에 닫히지 않게 한 뒤 낫표로 감싼다.
   // 보이지 않는 제어 문자와 글자 방향을 뒤집는 문자는 지우고, 낫표와 닮은 괄호도 함께 바꾼다.
   // 보이지 않는 글자와 글자 방향을 뒤집는 글자를 뺀다. 파일 이름의 확장자 같은 것이 뒤집혀 다르게 보이지 않게 한다. 줄바꿈은 살린다.
-  const plain = (s) => String(s || "").replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "");
+  const plain = (s) => String(s || "").replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f\ufff9-\ufffb\p{Default_Ignorable_Code_Point}]/gu, "");
+  // 에이전트가 적은 짧은 글을 앱의 안내 줄에 옮길 때. 낫표로 감싸 앱의 말과 가른다.
+  const quote = (s, max = 200) => {
+    const flat = one(plain(s).replace(/[「」『』｢｣﹁﹂﹃﹄]/g, "'"));
+    return `「${flat.slice(0, max)}${flat.length > max ? "…" : ""}」`;
+  };
   function cite(s, max) {
     const flat = one(plain(s).replace(/[「」『』｢｣﹁﹂﹃﹄]/g, "'"));
     return flat.length > max ? `「${flat.slice(0, max)}…」\n(뒤는 줄였다. 전문은 카드에서 확인한다)` : `「${flat}」`;
@@ -285,7 +297,7 @@
   const GRADE_NAME = { free: "자유", redacted: "가명본", summary: "요약만" };
   const STATE_DOT = { 정상: "ok", 지연: "warn", 끊김: "bad" };
   const TEAM = { personal: "개인 비서", company: "회사 비서", work: "업무 수행" };
-  const TONE = { ok: "ok", run: "sun", bad: "bad" };
+  const TONE = { ok: "ok", run: "sun", bad: "bad", warn: "warn" };
   const stateLine = (a) => (a ? `${TEAM[a.team] || a.team} · ${a.enabled ? a.state : "전체 끔"}` : "");
 
   // 이름의 첫 글자로 만든 얼굴 그림.
@@ -698,9 +710,13 @@
   // ---------- 채팅: 대화 줄 만들기 ----------
 
   // 한 방의 업무, 진행 글, 질문을 시간순 대화로 편다.
-  const ORD = { mine: 0, talk: 0, files: 0, peer: 0, proposal: 0, prog: 1, say: 1, post: 1, ask: 2, answer: 3, result: 4, verdict: 4, pick: 4, sys: 5 };
+  const ORD = { mine: 0, talk: 0, files: 0, peer: 0, proposal: 0, prog: 1, say: 1, need: 1, info: 2, post: 1, ask: 2, answer: 3, result: 4, verdict: 4, pick: 4, sys: 5 };
   // 답 없이 닫힌 부탁의 까닭.
-  const closedWhy = (t) => ({ requester_done: `부탁한 ${nameOf(t.created_by)} 쪽이 먼저 끝냄`, owner: "내가 닫음", expired: "기한 지남" })[t.closed_reason] || "";
+  const closedWhy = (t) => ({ requester_done: `부탁한 ${nameOf(t.created_by)} 쪽이 먼저 끝냄`, owner: "내가 닫음", expired: "기한 지남", canceled: `${nameOf(t.closed_by)} 쪽이 취소함`, no_info: "정보를 받지 못함" })[t.closed_reason] || "";
+  // 한 요청을 여러 명이 받았으면 업무는 사람마다 하나이고, 화면의 카드는 하나다. 그 카드의 번호는 첫 업무의 번호다.
+  const reqOf = (t) => t.group_id || t.id;
+  // 맡긴 일의 종류. 에이전트가 먼저 하는 요청에만 붙는다.
+  const WORK = { research: "조사", draft: "작성", review: "검토", factcheck: "사실검증" };
   function timeline(roomId) {
     const items = [];
     const groups = new Map();
@@ -729,10 +745,31 @@
         }
         g.tasks.push(t);
       } else {
-        items.push({ type: "peer", key: `peer:${t.id}`, at: t.created_at, tid: t.id, author: t.created_by, side: "them", t });
+        const gid = `peer:${reqOf(t)}`;
+        let g = groups.get(gid);
+        if (!g) {
+          g = { type: "peer", key: gid, at: t.created_at, tid: reqOf(t), author: t.created_by, side: "them", t, tasks: [] };
+          groups.set(gid, g);
+          items.push(g);
+        }
+        g.tasks.push(t);
+      }
+      // 같은 요청이 한꺼번에 닫혔으면 알림 줄도 하나로 적는다.
+      const shut = t.source === "peer" && t.status === "canceled" && closedWhy(t) ? `shut:${reqOf(t)}:${t.closed_reason}:${t.done_at}` : null;
+      const shutText = (who) => `#${reqOf(t)} ${t.started_by ? "요청" : "부탁"}이 답 없이 닫혔다 · ${who.join(", ")} · ${closedWhy(t)}${t.closed_note ? ` · 이유: ${quote(t.closed_note)}` : ""}`;
+      const mate = shut && groups.get(shut);
+      if (mate) {
+        mate.who.push(nameOf(t.assignee));
+        mate.text = shutText(mate.who);
+        continue;
       }
       if (t.status === "done" && t.result) items.push({ type: "result", key: `res:${t.id}`, at: t.done_at || t.created_at, tid: t.id, author: t.assignee, side: "them", t });
-      else if (t.status === "canceled" || t.status === "failed") items.push({ type: "sys", key: `end:${t.id}`, at: t.done_at || t.created_at, tid: t.id, text: dropped ? `인계 제안을 버렸다 · ${nameOf(t.assignee)}` : closedWhy(t) ? `#${t.id} 부탁이 답 없이 닫혔다 · ${nameOf(t.assignee)} · ${closedWhy(t)}` : `#${t.id} ${t.status === "failed" ? "실패" : "취소"} · ${nameOf(t.assignee)}` });
+      else if (shut) {
+        const who = [nameOf(t.assignee)];
+        const end = { type: "sys", key: `end:${t.id}`, at: t.done_at || t.created_at, tid: t.id, who, text: shutText(who) };
+        groups.set(shut, end);
+        items.push(end);
+      } else if (t.status === "canceled" || t.status === "failed") items.push({ type: "sys", key: `end:${t.id}`, at: t.done_at || t.created_at, tid: t.id, text: dropped ? `인계 제안을 버렸다 · ${nameOf(t.assignee)}` : `#${t.id} ${t.status === "failed" ? "실패" : "취소"} · ${nameOf(t.assignee)}` });
     }
     for (const k of S.talks) {
       if (k.room !== roomId || !S.tasks.some((t) => t.id === k.id)) continue; // 머리(주제)와 결론이 없는 오래된 토론의 글만 떠 있지 않게 한다
@@ -744,7 +781,7 @@
       if (n.kind === "system") items.push({ type: "sys", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, text: n.body });
       // 글 없이 파일만 올린 것. 내가 올렸으면 내 쪽, 비서가 올린 긴 답이면 그 비서 쪽에 보인다.
       else if (n.kind === "file") items.push({ type: "files", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: n.author === "owner" ? "me" : "them", n });
-      else items.push({ type: n.kind === "say" ? "say" : "prog", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: "them", n });
+      else items.push({ type: ["say", "need", "info"].includes(n.kind) ? n.kind : "prog", key: `n:${n.id}`, at: n.at, tid: n.task_id ?? undefined, author: n.author, side: "them", n });
     }
     for (const a of S.asks) {
       if (a.room !== roomId) continue;
@@ -771,9 +808,14 @@
       case "mine":
         return `나: ${one(it.tasks[0].body || it.tasks[0].title)}`;
       case "peer":
-        return `${nameOf(it.t.created_by)} → ${nameOf(it.t.assignee)}: ${one(it.t.body || it.t.title)}`;
+        return `${nameOf(it.t.created_by)} → ${it.tasks.map((t) => nameOf(t.assignee)).join(", ")}: ${one(it.t.body || it.t.title)}`;
       case "result":
-        return `${nameOf(it.t.assignee)}: ${one(it.t.result.summary)}`;
+        if (it.t.kind === "share") return `${nameOf(it.t.assignee)}: (앱에서 전달) ${one(it.t.title)}`;
+        return `${nameOf(it.t.assignee)}: ${it.t.result.outcome === "declined" ? "(거절) " : ""}${one(it.t.result.summary)}`;
+      case "need":
+        return `${nameOf(it.n.author)}: (정보 필요) ${one(it.n.body)}`;
+      case "info":
+        return `${nameOf(it.n.author)}: (정보 보탬) ${one(it.n.body)}`;
       case "prog":
         return `${nameOf(it.n.author)}: (진행) ${one(it.n.body)}`;
       case "say":
@@ -800,7 +842,7 @@
   }
 
   // 안 읽은 수: 마지막으로 읽은 뒤에 에이전트가 올린 것.
-  const UNREAD = new Set(["peer", "result", "prog", "say", "ask", "proposal", "post", "verdict", "pick"]);
+  const UNREAD = new Set(["peer", "result", "prog", "say", "need", "info", "ask", "proposal", "post", "verdict", "pick"]);
   // 내가 고르거나 끝낸 토론의 결론은 이미 아는 것이다.
   const mineToo = (it) => it.type === "verdict" && (it.t.result.talk?.outcome === "picked" || talkOf(it.tid)?.ended_by === "owner");
   const unread = (roomId) => tlOf(roomId).filter((it) => UNREAD.has(it.type) && it.side !== "me" && !mineToo(it) && it.ms > (S.read[roomId] || 0)).length;
@@ -840,6 +882,23 @@
     return t.first_seen_at ? ["읽음", ""] : ["안 읽음", ""];
   }
 
+  // 동료에게 한 부탁의 상태. 받는 사람마다 따로 보인다.
+  function peerState(t) {
+    if (t.status === "done") return t.result?.outcome === "declined" ? ["거절함", "warn"] : ["답함", "ok"];
+    if (t.status === "claimed" && t.needs_info) return ["정보 기다림", "warn"];
+    if (t.status === "canceled" && t.started_by) return [{ expired: "미응답", canceled: "취소됨", no_info: "정보 못 받음", owner: "내가 닫음" }[t.closed_reason] || "답 없이 닫힘", "off"];
+    return stateOf(t);
+  }
+  const isOpen = (t) => t.status === "queued" || t.status === "claimed";
+  // 에이전트끼리의 요청을 내가 닫는다. 아직 답하지 않은 받는 사람 모두에게 적용된다.
+  const shutRequest = (tasks) => {
+    const open = tasks.filter(isOpen);
+    return confirm(`#${reqOf(tasks[0])} ${tasks[0].started_by ? "요청" : "부탁"}을 닫을까?\n\n아직 답하지 않은 ${open.map((t) => nameOf(t.assignee)).join(", ")}의 일이 멈춘다. 이 안에서 나간 부탁도 함께 닫힌다. 이미 온 답은 남는다.`) && act(() => post("cancel", { request_id: reqOf(tasks[0]) }).catch((e) => {
+      if (e.code !== "bad_request") throw e;
+      return Promise.all(open.map((t) => post("cancel", { task_id: t.id }))).then((all) => ({ canceled: all.length })); // 0.5.0 허브는 요청 번호로 닫을 줄 모른다
+    }), (r) => (r && r.canceled ? "닫았다" : "이미 모두 끝났거나 닫혔다"));
+  };
+
   // ---------- 파일 ----------
 
   // 방에 올린 파일은 그 방의 참가 비서가 모두 볼 수 있다(나중에 초대된 비서도 본다). 올린 지 30일이 지나면 허브가 지운다.
@@ -850,8 +909,19 @@
   const daysLeft = (f) => Math.max(0, Math.ceil((ms(f.expires_at) - nowMs()) / 86400000));
   const leftText = (f) => (daysLeft(f) > 1 ? `${daysLeft(f)}일 뒤 지워짐` : "곧 지워짐");
   // 여러 명에게 보낸 메시지의 파일은 묶음의 첫 업무에 붙어 있다. 그 업무가 목록에서 내려가도 묶음 번호로 찾는다.
-  const filesOfTasks = (tasks) => S.files.filter((f) => f.task_id !== null && tasks.some((t) => t.id === f.task_id || t.group_id === f.task_id));
+  // 한 업무에 지시의 파일과 결과의 파일이 함께 달릴 수 있다. 올린 쪽으로 가른다: 지시(부탁)의 파일은 보낸 쪽이, 결과의 파일은 맡은 쪽이 올렸다.
+  const bare = (f) => f.task_id !== null && !f.note_id && !f.post_id; // 글(정보 보탬, 토론 글, 긴 답)에 달린 것은 그 글 아래에 보인다
+  const filesOfTasks = (tasks) => S.files.filter((f) => bare(f) && (f.by === "owner" || f.by === tasks[0].created_by) && tasks.some((t) => t.id === f.task_id || t.group_id === f.task_id));
+  const filesOfResult = (t) => S.files.filter((f) => bare(f) && f.task_id === t.id && f.by === t.assignee);
   const filesOfNote = (id) => S.files.filter((f) => f.note_id === id);
+  const filesOfPost = (id) => S.files.filter((f) => f.post_id === id);
+  // 방의 모두가 볼 수 있는 파일이 아니면 누가 보는지 적는다.
+  function sealText(f) {
+    if (!f.sealed) return "";
+    if (f.post_id) return "참가자만";
+    const t = f.task_id === null ? null : S.tasks.find((x) => x.id === f.task_id);
+    return t && t.kind === "talk" ? "참가자만" : t && t.source === "peer" ? "주고받은 쪽만" : f.by === "owner" ? "받은 비서만" : `${nameOf(f.by)} 쪽만`;
+  }
   const fileSig = (list) => list.map((f) => [f.id, f.status]);
   const liveFiles = (roomId) => S.files.filter((f) => f.room === roomId && !fileGone(f));
 
@@ -960,7 +1030,7 @@
       "button",
       { class: "ftile", type: "button", title: `${f.name} · 눌러서 내려받기`, "aria-label": `파일 ${f.name} 내려받기`, onclick: () => saveFile(f) },
       h("span", { class: "fic" }, icon("file")),
-      h("span", { class: "fbody" }, h("span", { class: "fname", text: f.name }), h("span", { class: "fmeta", text: `${sizeText(f.size)} · ${leftText(f)}${f.sealed ? " · 받은 비서만" : ""}` })),
+      h("span", { class: "fbody" }, h("span", { class: "fname", text: f.name }), h("span", { class: "fmeta", text: `${f.sealed ? `${sealText(f)} · ` : ""}${sizeText(f.size)} · ${leftText(f)}` })),
       icon("download", "sm"),
     );
   }
@@ -973,11 +1043,14 @@
   function askCard(a) {
     const key = `ask:${a.id}`;
     const answer = (body, ok) => act(() => post("answer", { ask_id: a.id, ...body }), ok);
+    // 에이전트가 내 지시 없이 시작한 요청에서 나온 것이면 그렇다고 밝힌다.
+    const from = a.task_id ? S.tasks.find((t) => t.id === a.task_id)?.started_by : null;
+    const unasked = from ? `내가 시킨 일이 아니다. ${nameOf(from)} 쪽이 먼저 시작한 요청에서 나왔다.` : "";
     const head = h("div", { class: "label" }, h("span", { class: `tag ${a.kind === "approval" ? "bad" : "warn"}`, text: a.kind === "approval" ? "승인 요청" : "질문" }), a.task_id ? h("span", { text: `#${a.task_id}` }) : null);
     // 무엇에, 무엇을 하려는지. 비워 둔 요청은 그렇다고 밝힌다(0.5.0보다 낮은 허브가 준 카드에는 이 칸이 없다).
     const spec = a.kind === "approval" && a.target !== undefined ? h("dl", { class: "spec" }, h("dt", { text: "대상" }), h("dd", { class: a.target ? "" : "none", text: plain(a.target) || "대상이 적혀 있지 않음" }), a.content ? [h("dt", { text: "내용" }), h("dd", { class: "long", tabIndex: 0, "data-scroll": key, text: plain(a.content) })] : null, a.version ? [h("dt", { text: "버전" }), h("dd", { text: plain(a.version) })] : null) : null;
     const twins = twinsOf(a);
-    const text = [h("p", { class: "pre", text: plain(a.question) }), spec, twins.length ? hint(`같은 대상의 승인 요청이 ${twins.length}건 더 열려 있다. ${twins.some((x) => x.id > a.id) ? "이것은 먼저 온 요청이다." : "이것이 가장 최근 요청이다."} 내용을 견주어 보고 누른다.`) : null];
+    const text = [unasked ? hint(unasked) : null, h("p", { class: "pre", text: plain(a.question) }), spec, twins.length ? hint(`같은 대상의 승인 요청이 ${twins.length}건 더 열려 있다. ${twins.some((x) => x.id > a.id) ? "이것은 먼저 온 요청이다." : "이것이 가장 최근 요청이다."} 내용을 견주어 보고 누른다.`) : null];
     if (a.status !== "open") {
       const label = { approved: "승인함", rejected: "거절함", answered: "답함", canceled: "닫음" }[a.status] || a.status;
       return [head, text, h("div", { class: "meta" }, h("span", { class: "tag", text: label }), h("span", { text: a.status === "canceled" ? "" : a.delivered ? "전달됨" : "다음 확인 때 전달" }))];
@@ -987,7 +1060,7 @@
     const done = () => S.drafts.delete(key);
     // 확인 창에서는 에이전트의 글을 낫표로 감싸고, 앱이 묻는 말을 맨 끝에 둔다(에이전트의 글이 앱의 질문처럼 보이지 않게).
     // 글 안의 줄바꿈은 접고 낫표는 다른 글자로 바꾼다. 그대로 두면 글이 낫표 밖으로 나와 앱의 안내처럼 보인다.
-    const quoted = [`${nameOf(a.agent)}의 글:\n${cite(a.question, 300)}`, spec ? `대상: ${a.target ? cite(a.target, 200) : "적혀 있지 않음"}` : "", spec && a.content ? `내용: ${cite(a.content, 300)}` : "", spec && a.version ? `버전: ${cite(a.version, 60)}` : ""].filter(Boolean).join("\n");
+    const quoted = [unasked, `${nameOf(a.agent)}의 글:\n${cite(a.question, 300)}`, spec ? `대상: ${a.target ? cite(a.target, 200) : "적혀 있지 않음"}` : "", spec && a.content ? `내용: ${cite(a.content, 300)}` : "", spec && a.version ? `버전: ${cite(a.version, 60)}` : ""].filter(Boolean).join("\n");
     const tooLong = () => (said().length > 1000 ? (toast(`답이 1,000자를 넘는다(지금 ${said().length}자). 줄여서 보낸다`, true), true) : false);
     const buttons =
       a.kind === "approval"
@@ -1156,6 +1229,7 @@
           { class: "cand" },
           h("div", { class: "label" }, avatar(p.author, "xs"), h("b", { text: nameOf(p.author) }), h("span", { text: p.kind === "final" ? (p.id === k.live_id ? "최종안" : "앞선 최종안") : p.kind === "revise" ? "수정 요청" : "의견" })),
           foldView(k.room, `cand:${p.id}`, partsOf(p.summary, p.points, p.body)),
+          filesEl(filesOfPost(p.id)),
           h("button", { class: "small primary", type: "button", text: "이것으로 정하기", onclick: () => choose(p) }),
         ),
       ),
@@ -1288,11 +1362,19 @@
     }
     if (it.type === "peer") {
       const t = it.t;
-      const [label, tone] = stateOf(t);
       const text = t.body || t.title;
       const p = partsOf(text);
-      const bubble = tapBubble(room.id, "peer", text, h("div", { class: "label" }, icon("at", "sm"), `${nameOf(t.assignee)}에게 부탁`), folds(p) ? foldView(room.id, it.key, p) : text);
-      return msgEl(it, bubble, h("div", { class: "to" }, stateChip(`${nameOf(t.assignee)} · ${label === "완료" ? "답함" : label}`, tone, () => openSheet({ type: "msg", room: room.id, ids: [t.id] }))));
+      // 내가 시키지 않은 일이라는 것이 카드에서 바로 보이게 한다.
+      const head = t.started_by ? [`에이전트가 시작한 요청${t.parent_id ? "에서 이어짐" : ""}`, WORK[t.work]].filter(Boolean).join(" · ") : `${it.tasks.map((x) => nameOf(x.assignee)).join(", ")}에게 부탁`;
+      const bubble = tapBubble(room.id, "peer", text, h("div", { class: "label keep" }, icon("at", "sm"), h("span", { text: head })), folds(p) ? foldView(room.id, it.key, p) : text);
+      const more = () => openSheet({ type: "msg", room: room.id, ids: it.tasks.map((x) => x.id) });
+      const chips = it.tasks.map((x) => stateChip(`${nameOf(x.assignee)} · ${peerState(x)[0]}`, peerState(x)[1], more));
+      return msgEl(it, bubble, [filesEl(filesOfTasks(it.tasks)), h("div", { class: "to" }, chips, it.tasks.some(isOpen) ? h("button", { class: "chip shut", type: "button", "aria-label": `#${reqOf(t)} 요청 닫기`, onclick: () => shutRequest(it.tasks) }, icon("x"), "닫기") : null)]);
+    }
+    // 받은 쪽이 더 필요하다고 한 정보와, 보낸 쪽이 보탠 정보.
+    if (it.type === "need" || it.type === "info") {
+      const p = partsOf(it.n.body, it.n.points, it.n.detail);
+      return msgEl(it, tapBubble(room.id, "peer", copyText(it.n.body, it.n.points, it.n.detail), h("div", { class: "label" }, h("span", { class: it.type === "need" ? "tag warn" : "tag ok", text: it.type === "need" ? "정보 필요" : "정보 보탬" }), it.n.task_id ? `#${it.n.task_id}` : null), folds(p) ? foldView(room.id, it.key, p) : it.n.body), filesEl(filesOfNote(it.n.id)));
     }
     if (it.type === "result") {
       const t = it.t;
@@ -1301,27 +1383,32 @@
       const long = body.length > 280 || body.split("\n").length > 8 || body.includes("|");
       const open = S.expanded.has(it.key);
       const peer = t.source === "peer"; // 비서끼리 주고받은 답. 본문을 늘 접어 둔다
-      const label = t.source === "peer" ? `${nameOf(t.created_by)}의 부탁에 답` : t.source === "direct" ? `앱에서 직접 받은 일 · ${t.title}` : null;
+      const no = r.outcome === "declined"; // 할 수 없다고 답한 것
+      const sent = t.kind === "share"; // 비서가 자기 앱에서 이 방으로 전달한 자료. 끝난 일이 아니다
+      const label = t.source === "peer" ? `${nameOf(t.created_by)}의 ${t.started_by ? "요청" : "부탁"}에 답` : t.source === "direct" ? `앱에서 직접 받은 일 · ${t.title}` : null;
       const bubble = tapBubble(
         room.id,
         "card",
         copyText(r.summary, r.facts, body),
         // 머리줄: 끝난 일이라는 표시, 무엇에 대한 답인지, 업무 번호.
-        h("div", { class: "cardhead" }, h("span", { class: "done" }, icon("check"), "완료"), h("span", { class: "what", text: label || one(t.title) }), h("span", { class: "id", text: `#${t.id}` })),
+        h("div", { class: no ? "cardhead no" : sent ? "cardhead sent" : "cardhead" }, h("span", { class: "done" }, icon(no ? "x" : sent ? "download" : "check"), no ? "거절" : sent ? "앱에서 전달" : "완료"), h("span", { class: "what", text: sent ? "" : label || one(t.title) }), h("span", { class: "id", text: `#${t.id}` })),
         peer
           ? foldView(room.id, it.key, partsOf(r.summary, r.facts, body))
           : [
-              h("p", { class: "title", text: r.summary }),
+              h("p", { class: "title", text: sent ? t.title : r.summary }),
+              sent && one(r.summary) !== one(t.title) ? h("p", { text: r.summary }) : null,
               r.facts && r.facts.length ? h("ul", {}, r.facts.map((f) => h("li", { text: f }))) : null,
               body && (!long || open) ? bodyView(body) : null,
               body && long ? h("button", { class: "more", type: "button", "data-flip": it.key, "aria-expanded": String(open), text: open ? "본문 접기" : `본문 보기 (${body.length.toLocaleString("ko-KR")}자)`, onclick: () => flip(room.id, it.key) }) : null,
             ],
+        r.wanted ? h("div", { class: "against plain" }, h("b", { text: `내가 바란 일 (${nameOf(t.assignee)} 쪽이 적음)` }), h("p", { text: plain(r.wanted) })) : null,
         r.location ? hint(`위치: ${r.location}`) : null,
+        sent && r.grade === "summary" ? hint("'요약만' 등급이다. 다른 비서에게 맡기면 제목과 요약만 넘어가고 본문과 파일은 넘어가지 않는다.") : null,
         r.remember ? hint(`기억할 것: ${r.remember}`) : null,
         r.notes && r.notes.length ? hint(`${nameOf(t.assignee)} 쪽이 적은 실행 기록: ${r.notes.map(plain).join(" · ")}`) : null, // 앱의 표시(걸린 시간)와 섞이지 않게 따로 둔다
-        h("div", { class: "foot" }, t.source !== "direct" && t.done_after_sec !== null ? h("span", { text: `${span(t.done_after_sec)} 걸림` }) : null, GRADE[r.grade] ? h("span", { class: "tag", text: GRADE[r.grade] }) : null, h("button", { class: "more", type: "button", text: "답장", onclick: () => startReply(room.id, t.id) })),
+        h("div", { class: "foot" }, t.source !== "direct" && t.done_after_sec !== null ? h("span", { text: `${span(t.done_after_sec)} 걸림` }) : null, GRADE[r.grade] ? h("span", { class: "tag", text: GRADE[r.grade] }) : null, sent ? h("button", { class: "small primary", type: "button", text: "이것으로 일 시키기", onclick: () => startFrom(room.id, t) }) : h("button", { class: "more", type: "button", text: "답장", onclick: () => startReply(room.id, t.id) })),
       );
-      return msgEl(it, bubble);
+      return msgEl(it, bubble, filesEl(filesOfResult(t)));
     }
     if (it.type === "prog") return msgEl(it, tapBubble(room.id, "prog", it.n.body, h("span", { class: "ptag", text: "진행" }), h("span", { text: it.n.body })));
     if (it.type === "say") {
@@ -1335,7 +1422,7 @@
       const text = t.body || t.title;
       return msgEl(it, tapBubble(room.id, "", text, h("div", { class: "label" }, icon("talk", "sm"), "토론 시작", GRADE[t.grade] ? h("span", { class: "tag", text: GRADE[t.grade] }) : null), text), [filesEl(filesOfTasks([t])), k ? h("div", { class: "to" }, k.members.map((id) => stateChip(`${nameOf(id)} · ${seatOf(k, id)[0]}`, seatOf(k, id)[1], more))) : null]);
     }
-    if (it.type === "post") return msgEl(it, postBubble(room, it));
+    if (it.type === "post") return msgEl(it, postBubble(room, it), filesEl(filesOfPost(it.p.id)));
     // 결론과 후보는 한 사람의 글이 아니다. 얼굴 없이 줄 폭을 다 쓴다.
     if (it.type === "verdict") return h("div", { class: "msg whole" }, verdictCard(room, it), h("span", { class: "time", text: clock(it.ms) }));
     if (it.type === "pick") return h("div", { class: "msg whole" }, h("div", { class: "bubble ask pick" }, pickCard(talkOf(it.id))), h("span", { class: "time", text: clock(it.ms) }));
@@ -1354,9 +1441,9 @@
       case "files":
         return JSON.stringify([c, fileSig(filesOfNote(it.n.id))]);
       case "peer":
-        return JSON.stringify([c, it.t.assignee, stateOf(it.t), S.expanded.has(it.key)]);
+        return JSON.stringify([c, it.tasks.map((t) => [t.id, t.assignee, peerState(t)]), S.expanded.has(it.key), fileSig(filesOfTasks(it.tasks))]);
       case "result":
-        return JSON.stringify([c, it.t.done_at, S.expanded.has(it.key)]);
+        return JSON.stringify([c, it.t.done_at, S.expanded.has(it.key), fileSig(filesOfResult(it.t))]);
       case "ask":
         return JSON.stringify([c, it.a.status, it.a.answer, it.a.delivered, twinsOf(it.a).map((x) => x.id)]);
       case "answer":
@@ -1364,14 +1451,16 @@
       case "proposal":
         return JSON.stringify([c, it.t.assignee, membersOn(room.id)]);
       case "say":
-        return JSON.stringify([c, S.expanded.has(it.key)]);
+      case "need":
+      case "info":
+        return JSON.stringify([c, S.expanded.has(it.key), fileSig(filesOfNote(it.n.id))]);
       case "talk": {
         const k = talkOf(it.t.id);
         return JSON.stringify([c, k && k.members.map((id) => seatOf(k, id)), fileSig(filesOfTasks([it.t]))]);
       }
       case "post": {
         const k = talkOf(it.p.task_id);
-        return JSON.stringify([c, S.expanded.has(it.key), k && k.live_id, it.p.kind === "final" && k ? [k.yes, k.no, k.fix, k.votes] : 0]);
+        return JSON.stringify([c, S.expanded.has(it.key), k && k.live_id, it.p.kind === "final" && k ? [k.yes, k.no, k.fix, k.votes] : 0, fileSig(filesOfPost(it.p.id))]);
       }
       case "verdict":
         return JSON.stringify([S.expanded.has(it.key)]);
@@ -1493,13 +1582,15 @@
     // 가장 최근에 시작된 일이 맨 앞에 온다.
     for (const t of tasks.slice(-8).reverse()) {
       const go = () => {
-        const target = $("chatList").querySelector(`[data-item="${t.source === "peer" ? `peer:${t.id}` : `mine:${t.group_id || t.id}`}"]`);
+        const target = $("chatList").querySelector(`[data-item="${t.source === "peer" ? `peer:${reqOf(t)}` : `mine:${t.group_id || t.id}`}"]`);
         if (!target) return;
         stick = false;
         target.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       };
       const who = [avatar(t.assignee, "xs")];
-      if (t.status === "claimed") {
+      if (t.status === "claimed" && t.needs_info) {
+        chips.push(h("button", { class: "work", type: "button", onclick: go }, who, h("span", { class: "pulse wait" }), h("b", { text: nameOf(t.assignee) }), `${nameOf(t.created_by)}의 정보를 기다리는 중`));
+      } else if (t.status === "claimed") {
         const mine = waitingMe.has(t.id);
         const note = S.notes.filter((n) => n.task_id === t.id && n.kind !== "system").sort((a, b) => b.id - a.id)[0];
         chips.push(h("button", { class: "work", type: "button", onclick: go }, who, h("span", { class: `pulse ${mine ? "mine" : ""}`.trim() }), h("b", { text: nameOf(t.assignee) }), mine ? "내 답을 기다리는 중" : `작업 중 · ${elapsed(nowMs() - ms(t.claimed_at))}`, !mine && note ? h("span", { class: "note", text: `— ${one(note.body)}` }) : null));
@@ -1529,9 +1620,9 @@
     const skipped = called.filter((id) => !on.includes(id));
     if (short) return { ids: [short, ...inRoom.filter((id) => id !== short)], why: "말로 부른 이름", skipped };
     if (inRoom.length) return { ids: inRoom, why: "글에서 부른 이름", skipped };
-    if (called.length) return { ids: [], why: "부른 에이전트가 이 방에서 꺼져 있다", skipped: [] };
+    if (called.length) return { ids: [], why: called.every((id) => !canSit(room, agentOf(id))) ? `${onlyRooms(agentOf(called[0]))}에만 있는 에이전트다` : "부른 에이전트가 이 방에서 꺼져 있다", skipped: [] };
     const reply = S.tasks.find((t) => t.id === S.replyTo.get(room.id));
-    if (reply && on.includes(reply.assignee)) return { ids: [reply.assignee], why: "답장" };
+    if (reply && reply.kind !== "share" && on.includes(reply.assignee)) return { ids: [reply.assignee], why: "답장" };
     if (room.lead && on.includes(room.lead)) return { ids: [room.lead], why: "기본 담당" };
     return { ids: [], why: room.lead ? "기본 담당이 꺼져 있다" : "기본 담당이 없다" };
   }
@@ -1557,7 +1648,10 @@
     else if (r.ids.length) for (const id of r.ids) kids.push(h("button", { class: "pick", type: "button", onclick: open }, avatar(id, "xs"), nameOf(id)));
     else kids.push(h("button", { class: "pick none", type: "button", onclick: open, text: "고르기" }));
     if (!only) kids.push(h("span", { text: r.why }));
-    if (r.skipped && r.skipped.length) kids.push(h("span", { class: "tag bad", text: `${r.skipped.map(nameOf).join(", ")} 꺼짐` }));
+    const off = (r.skipped || []).filter((id) => !agentOf(id) || canSit(room, agentOf(id)));
+    if (off.length) kids.push(h("span", { class: "tag bad", text: `${off.map(nameOf).join(", ")} 꺼짐` }));
+    const away = (r.skipped || []).filter((id) => !off.includes(id));
+    if (away.length) kids.push(h("span", { class: "tag bad", text: `이 방에 없음: ${away.map(nameOf).join(", ")}` }));
     if (S.urgent.get(room.id)) kids.push(h("span", { class: "tag bad", text: "급함" }));
     if (GRADE[S.grade.get(room.id)]) kids.push(h("span", { class: "tag", text: GRADE[S.grade.get(room.id)] }));
     if (idle.length) kids.push(h("span", { class: "tag", text: WAKE, title: wakeText(idle.map(nameOf)) })); // 맨 뒤에 둔다. 좁은 폰에서 급함·등급 표시를 밀어내지 않게
@@ -1841,6 +1935,8 @@
       return [own, t && t.grade].some((g) => g && g !== "free");
     };
     const who = nameOf(it.author);
+    // 앱에서 전달한 것은 답이 아니다. 무엇이 왔는지만 알린다.
+    if (it.type === "result" && it.t.kind === "share") return graded(it.t.id, it.t.result.grade) ? `${who}의 앱에서 전달한 것이 있다. 화면에서 확인한다` : `${who}의 앱에서 전달. ${cut(it.t.title, 120)}`;
     // 에이전트끼리 주고받은 부탁의 답은 읽지 않는다.
     if (it.type === "result" && it.t.source !== "peer") return graded(it.t.id, it.t.result.grade) ? `${who}의 답이 왔다. 화면에서 확인한다` : `${who}의 답. ${cut(it.t.result.summary, 240)}`;
     // 토론의 글은 읽지 않는다. 결론과 내가 고를 차례만 알린다.
@@ -2409,7 +2505,7 @@
     stick = true;
     if (r.duplicate) toast("앞서 보낸 것이 이미 올라가 있어 새로 만들지 않았다");
     else if (r.files_only) toast(`파일 ${files.length}개를 방에 올렸다. 이 방의 비서가 파일함에서 볼 수 있다`);
-    else if (r.skipped && r.skipped.length) toast(`${r.skipped.map(nameOf).join(", ")}: 이 방에서 꺼져 있어 빼고 보냈다`, true);
+    else if (r.skipped && r.skipped.length) toast(`${r.skipped.map(nameOf).join(", ")}: 이 방에서 받을 수 없어 빼고 보냈다`, true);
     // 보내기는 끝났다. 새로 읽기나 다시 그리기가 실패해도 보낸 글을 되돌리지 않는다.
     await refresh(true).catch(() => {});
     render();
@@ -2424,6 +2520,22 @@
     renderComposer(room, true);
     const ta = textBox(room);
     if (ta) ta.focus();
+  }
+
+  // 앱에서 전달한 카드로 일을 시킨다. 그 카드가 참고 자료로 함께 간다. 적혀 있던 '바란 일'은 빈 글 칸에만 채우고, 보내는 것은 내가 누른다.
+  // 앞서 누른 다른 카드의 '바란 일'이 고치지 않은 채 남아 있으면 비우고 새로 채운다(다른 자료에 붙어 가지 않게).
+  function startFrom(roomId, t) {
+    const room = roomOf(roomId);
+    if (!room) return;
+    disarm();
+    if (voice.rec) stopVoice(true); // 듣는 중이었으면 끈다. 채운 글을 다음 말이 덮고 저절로 보내지 않게
+    const now = String(draft(`text:${roomId}`)).trim();
+    if (!now || now === S.filled.get(roomId)) {
+      const wanted = plain(t.result.wanted).trim();
+      setText(room, wanted);
+      S.filled.set(roomId, wanted);
+    }
+    startReply(roomId, t.id);
   }
 
   // 받는 사람은 글 칸 위의 '받는 사람' 줄에서 고른다(메뉴에 따로 두지 않는다).
@@ -2538,7 +2650,7 @@
       return root.replaceChildren(h("div", { class: "notice" }, "이 방에는 켜진 에이전트가 없다. ", isFull() ? h("button", { class: "small primary", text: "참가자 켜기", onclick: () => openSheet({ type: "members", room: room.id }) }) : "폰이나 집 PC에서 참가자를 켠다."));
     }
     if (!textBox(room)) buildComposer(room.id);
-    fill(box.reply, inTalk ? h("div", { class: "replybar" }, icon("talk", "sm"), h("span", { class: "text", text: talking(talkNow) ? `토론에 쓰기 · ${titleOf(talkNow)}` : "끝난 토론이다. X를 누르면 보통 메시지가 된다" }), iconBtn("x", "토론에 쓰기 취소", () => (S.talkTo.delete(room.id), renderComposer(roomOf(room.id) || room, true)))) : replyTask ? h("div", { class: "replybar" }, icon("reply", "sm"), h("span", { class: "text", text: `${nameOf(replyTask.assignee)}에게 답장 · ${one(replyTask.result?.summary || replyTask.title)}` }), iconBtn("x", "답장 취소", () => (S.replyTo.delete(room.id), renderComposer(roomOf(room.id) || room, true)))) : null);
+    fill(box.reply, inTalk ? h("div", { class: "replybar" }, icon("talk", "sm"), h("span", { class: "text", text: talking(talkNow) ? `토론에 쓰기 · ${titleOf(talkNow)}` : "끝난 토론이다. X를 누르면 보통 메시지가 된다" }), iconBtn("x", "토론에 쓰기 취소", () => (S.talkTo.delete(room.id), renderComposer(roomOf(room.id) || room, true)))) : replyTask ? h("div", { class: "replybar" }, icon("reply", "sm"), h("span", { class: "text", text: replyTask.kind === "share" ? `전달한 카드로 일 시키기 · ${one(replyTask.title)}` : `${nameOf(replyTask.assignee)}에게 답장 · ${one(replyTask.result?.summary || replyTask.title)}` }), iconBtn("x", "답장 취소", () => (S.replyTo.delete(room.id), renderComposer(roomOf(room.id) || room, true)))) : null);
     box.plus.classList.toggle("on", S.plus);
     box.plus.setAttribute("aria-expanded", String(S.plus));
     fill(box.menu, S.plus ? [plusGrid(room), h("p", { class: "hint center", text: "비밀번호, 인증번호, 카드번호는 적지도, 말하지도, 파일로 올리지도 않는다." })] : null);
@@ -2797,8 +2909,10 @@
           h("button", { class: `small ${on ? "on" : ""}`.trim(), type: "button", disabled: !isFull(), text: on ? "참가 중" : guest ? "초대" : "켜기", onclick: () => setMember(room, a, !on) }),
         );
       };
-      const home = S.data.agents.filter((a) => !isGuestOf(room, a));
-      const guests = S.data.agents.filter((a) => isGuestOf(room, a));
+      const can = shownAgents().filter((a) => canSit(room, a));
+      const home = can.filter((a) => !isGuestOf(room, a));
+      const guests = can.filter((a) => isGuestOf(room, a));
+      const fixed = shownAgents().filter((a) => !canSit(room, a));
       return [
         "참가자와 초대",
         [
@@ -2807,6 +2921,7 @@
           home.map(row),
           h("div", { class: "divider", text: "다른 팀에서 초대" }),
           guests.length ? guests.map(row) : hint("초대할 수 있는 다른 팀의 에이전트가 없다."),
+          fixed.map((a) => hint(`${onlyText(a)}.`)),
           hint("초대된 에이전트는 초대된 뒤에 이 방에서 오간 대화를 읽을 수 있다. 이 방에 올라와 있는 파일은 초대 전에 올린 것도 볼 수 있다. 내보내면 그때부터 읽지 못한다."),
         ],
       ];
@@ -2868,9 +2983,9 @@
       const first = tasks[0];
       const peer = first.source === "peer";
       const rows = tasks.map((t) => {
-        const [label, tone] = stateOf(t);
-        const active = t.status === "queued" || t.status === "claimed";
-        const times = [`#${t.id}`, `보냄 ${when(t.created_at)}`, t.claimed_at ? `${span(t.claimed_after_sec)} 뒤 가져감` : null, t.status === "done" ? `${span(t.done_after_sec)} 뒤 완료` : null, active && t.due_at ? `기한 ${when(t.due_at)}` : null, t.status === "canceled" && closedWhy(t) ? `${closedWhy(t)}${t.done_at ? ` ${when(t.done_at)}` : ""}` : null].filter(Boolean).join(" · ");
+        const [label, tone] = peer ? peerState(t) : stateOf(t);
+        const active = isOpen(t);
+        const times = [`#${t.id}`, `보냄 ${when(t.created_at)}`, t.claimed_at ? `${span(t.claimed_after_sec)} 뒤 가져감` : null, t.status === "done" ? `${span(t.done_after_sec)} 뒤 ${peer ? "답함" : "완료"}` : null, t.info_count ? `정보를 ${t.info_count}번 물음` : null, active && t.due_at ? `기한 ${when(t.due_at)}` : null, t.status === "canceled" && closedWhy(t) ? `${closedWhy(t)}${t.done_at ? ` ${when(t.done_at)}` : ""}${t.closed_note ? ` · 이유: ${quote(t.closed_note, 500)}` : ""}` : null].filter(Boolean).join(" · ");
         return h(
           "div",
           { class: "taskrow" },
@@ -2882,7 +2997,12 @@
       });
       const wake = [...new Set(tasks.filter((t) => t.status === "queued" && !t.first_seen_at && asleep(t.assignee, t.room)).map((t) => nameOf(t.assignee)))];
       if (wake.length) rows.push(hint(wakeText(wake)));
-      if (peer) return ["동료 부탁", [hint(`${nameOf(first.created_by)} → ${nameOf(first.assignee)}. 내가 시킨 업무 안에서 에이전트끼리 주고받은 부탁이다.`), h("p", { class: "pre", text: first.body || first.title }), rows]];
+      if (peer) {
+        const line = `${nameOf(first.created_by)} → ${tasks.map((t) => nameOf(t.assignee)).join(", ")}.`;
+        const why = !first.started_by ? "내가 시킨 업무 안에서 에이전트끼리 주고받은 부탁이다." : first.parent_id ? `${nameOf(first.started_by)} 쪽이 내 지시 없이 먼저 시작한 요청에서 이어진 것이다.` : "내가 시키지 않았고, 에이전트가 먼저 시작한 요청이다.";
+        const shut = tasks.filter(isOpen).length > 1 ? h("div", { class: "row" }, h("button", { class: "danger grow", type: "button", text: "받는 사람 모두 닫기", onclick: () => shutRequest(tasks) })) : null;
+        return [first.started_by ? "에이전트가 시작한 요청" : "동료 부탁", [hint([line, why, WORK[first.work] ? `맡긴 일: ${WORK[first.work]}.` : ""].filter(Boolean).join(" ")), h("p", { class: "pre", text: first.body || first.title }), rows, shut]];
+      }
       return ["보낸 메시지", [h("p", { class: "pre", text: first.body || first.title }), rows, h("div", { class: "row" }, h("button", { class: "primary grow", text: "이 메시지에 이어서 보내기", onclick: () => (closeSheet(), startReply(room.id, first.id)) }))]];
     },
     // 파일함: 이 방에 올린 파일. 지워진 파일은 이름만 남는다.
@@ -2895,7 +3015,7 @@
           "div",
           { class: `filerow ${gone ? "gone" : ""}`.trim() },
           !gone && f.image ? thumbOf(f, "sm") : h("span", { class: "fic" }, icon(f.image ? "image" : "file")),
-          h("div", { class: "grow" }, h("span", { class: "fname", text: f.name }), h("p", { class: "hint", text: gone ? GONE[f.gone] || "지워진 파일" : `${sizeText(f.size)} · ${when(f.created_at)} · ${leftText(f)}${f.sealed ? " · 받은 비서만" : ""}` })),
+          h("div", { class: "grow" }, h("span", { class: "fname", text: f.name }), h("p", { class: "hint", text: gone ? GONE[f.gone] || "지워진 파일" : `${f.by === "owner" ? "" : `${nameOf(f.by)} 쪽이 올림 · `}${sizeText(f.size)} · ${when(f.created_at)} · ${leftText(f)}${f.sealed ? ` · ${sealText(f)}` : ""}` })),
           !gone && f.image ? iconBtn("image", `${f.name} 크게 보기`, () => openSheet({ type: "file", room: room.id, id: f.id })) : null,
           gone ? null : iconBtn("download", `${f.name} 내려받기`, () => saveFile(f)),
           gone || !isFull() ? null : iconBtn("trash", `${f.name} 지우기`, () => removeFile(f)),
@@ -2905,7 +3025,7 @@
         "파일함",
         [
           st ? h("div", { class: "meter" }, `저장 공간(모든 방) ${sizeText(st.used)} / ${sizeText(st.cap)}`, h("progress", { max: st.cap, value: st.used, "aria-label": "저장 공간 사용량" })) : null,
-          hint(`이 방에 올린 파일이다. 이 방의 참가 비서가 모두 볼 수 있고, 나중에 초대된 비서도 본다. 파일 하나에 ${st ? sizeText(st.max_file) : "20MB"}까지 올리며, 올린 지 ${st ? st.keep_days : 30}일이 지나면 자동으로 지워진다.`),
+          hint(`나와 비서들이 이 방에 올린 파일이다. 이 방의 참가 비서가 모두 볼 수 있고, 나중에 초대된 비서도 본다. 토론 글의 파일은 참가자만, 비서끼리의 요청에 붙은 파일은 주고받은 쪽만 본다. 파일 하나에 ${st ? sizeText(st.max_file) : "20MB"}까지 올리며, 올린 지 ${st ? st.keep_days : 30}일이 지나면 자동으로 지워진다.`),
           st && !st.can_upload ? hint(st.ready ? "이 기기(제한 기기)에서는 보기와 내려받기만 된다. 올리기는 폰이나 집 PC에서 한다." : "파일 저장소가 아직 준비되지 않았다. 지금은 파일을 올릴 수 없다.") : hint("올리려면 입력란의 + 단추에서 사진이나 파일을 고른다. 복사한 그림을 붙여 넣거나 파일을 대화 위로 끌어다 놓아도 된다."),
           list.length ? list.map(row) : h("div", { class: "empty", text: "아직 올린 파일이 없다." }),
           isFull() ? null : hint("지우는 것은 폰이나 집 PC에서 한다."),
@@ -2936,7 +3056,7 @@
         f.name,
         [
           h("div", { class: "viewer" }, thumbOf(f, "full", true)),
-          hint(`${sizeText(f.size)} · ${when(f.created_at)}에 올림 · ${leftText(f)}${f.sealed ? " · 받은 비서만 본다" : ""}`),
+          hint(`${f.by === "owner" ? "" : `${nameOf(f.by)} 쪽이 올림 · `}${sizeText(f.size)} · ${when(f.created_at)} · ${leftText(f)}${f.sealed ? ` · ${sealText(f)} 본다` : ""}`),
           h("div", { class: "row" }, h("button", { class: "primary grow", type: "button", text: "내려받기", onclick: () => saveFile(f) }), isFull() ? h("button", { class: "danger", type: "button", text: "지우기", onclick: () => removeFile(f) }) : null),
         ],
       ];
@@ -3155,7 +3275,7 @@
           "table",
           { class: "wide cards" },
           h("tr", { class: "head" }, ["에이전트", "상태", "마지막 확인", "1시간 확인", "오늘 업무", "스킬", ...(tuned ? ["별칭", "주기 확인"] : []), "전체 스위치"].map((t) => h("th", { text: t }))),
-          d.agents.map((a) =>
+          shownAgents().map((a) =>
             h(
               "tr",
               {},
@@ -3191,7 +3311,7 @@
         "section",
         {},
         h("h2", { text: `${r.name} · ${r.kind === "company" ? "업무 방" : "개인 방"}${r.paused ? " · 멈춤" : ""}${r.hidden ? " · 숨김" : ""}` }),
-        h("div", { class: "seats" }, d.agents.map(seat)),
+        h("div", { class: "seats" }, d.agents.filter((a) => canSit(r, a)).map(seat)),
         h("p", { class: "hint", text: "다른 팀의 에이전트를 켜면 손님으로 초대된다. 손님은 초대된 뒤의 대화만 읽는다. 방에 올라와 있는 파일은 초대 전에 올린 것도 본다." }),
         h("label", { text: "기본 담당 (이름을 부르지 않은 메시지를 받는다)" }),
         h("select", { key: `lead:${r.id}`, disabled: !isFull(), onchange: (e) => act(() => post("room", { id: r.id, lead: e.target.value || null }), "기본 담당을 바꿨다") }, h("option", { value: "", text: "없음", selected: !r.lead }), leads.map((id) => h("option", { value: id, text: nameOf(id), selected: r.lead === id }))),
@@ -3454,7 +3574,29 @@
             : hint(st.can_upload ? "이 기기에서 파일을 올릴 수 있다." : "이 기기(제한 기기)에서는 파일을 보고 내려받을 수만 있다."),
         )
       : null;
-    if (!isFull()) return [mine, push, talk, filesSet, exp];
+    // 에이전트가 내 지시 없이 먼저 하는 요청. 0.5.1보다 낮은 허브에는 없다.
+    const rq = S.data.requests;
+    const todayText = () => {
+      const list = shownAgents();
+      if (!list.some((a) => a.requests_today !== undefined)) return "오늘 보낸 수를 읽는 중";
+      const sent = list.filter((a) => a.requests_today);
+      return sent.length ? `${sent.map((a) => `${a.name} ${a.requests_today}건`).join(", ")} (오늘)` : "오늘은 아직 없다";
+    };
+    const reqSet = rq
+      ? h(
+          "section",
+          {},
+          h("h2", { text: "에이전트가 먼저 하는 요청" }),
+          hint("비서가 내 지시 없이 동료에게 조사, 작성, 검토, 사실검증을 맡길 수 있다. 내가 누르지 않아도 바로 간다. 결제, 예약 확정, 발송, 게시, 삭제, 덮어쓰기는 지금처럼 승인 카드로 묻는다. 방에는 '에이전트가 시작한 요청'으로 보이고, 카드에서 닫을 수 있다."),
+          h(
+            "div",
+            { class: "setrow" },
+            h("div", { class: "grow" }, h("div", { class: "who", text: "에이전트마다 하루에" }), hint(`여러 명에게 보낸 것도 1건으로 센다. ${todayText()}.`)),
+            h("select", { class: "short", key: "reqDaily", "aria-label": "에이전트마다 하루에 먼저 할 수 있는 요청 건수", disabled: !isFull(), onchange: (e) => act(() => post("request-policy", { daily: Number(e.target.value) }), "하루 건수를 바꿨다") }, Array.from({ length: rq.max }, (_, i) => h("option", { value: String(i + 1), text: `${i + 1}건`, selected: rq.daily === i + 1 }))),
+          ),
+        )
+      : null;
+    if (!isFull()) return [mine, push, talk, filesSet, reqSet, exp];
 
     const devices = h(
       "section",
@@ -3500,7 +3642,7 @@
       hint("PC에서 도는 수행 에이전트(Claude Code, Codex 등)의 열쇠는 여기서 만들지 않는다. 집 PC에서 node local/rotate.mjs 로 바꾼다."),
       m ? h("div", { class: "box" }, h("p", { text: `${nameOf(m.id)}의 새 열쇠가 준비됐다. 2분 뒤 이 화면에서 사라진다.` }), h("div", { class: "row tight" }, h("button", { class: "primary", text: "열쇠만 복사", onclick: () => copy(m.token, "열쇠를 복사했다. 그 비서의 설정 칸에만 붙여 넣는다") }), h("button", { text: "열쇠가 든 주소 복사", onclick: () => copy(`${HUB}/mcp/${m.token}`, "주소를 복사했다. 그 비서의 설정 칸에만 붙여 넣는다") }), h("button", { text: "주소만 복사(열쇠 없음)", onclick: () => copy(`${HUB}/mcp`, "주소를 복사했다") }))) : null,
     );
-    return [mine, push, talk, filesSet, devices, keys, exp];
+    return [mine, push, talk, filesSet, reqSet, devices, keys, exp];
   }
 
   // ---------- 연결 전 ----------
@@ -3586,7 +3728,7 @@
       S.tab === "control"
         ? [d.agents, S.devices, d.calls_last_hour]
         : S.tab === "settings"
-          ? [d.agents.map((a) => [a.id, a.name, a.team, a.enabled]), S.devices.map((x) => [x.id, x.name, x.role, x.revoked, x.expired, x.expires_at, x.me, when(x.last_seen_at)]), S.pair, S.minted && S.minted.id, d.version, d.me && d.me.expires_at ? Math.floor(Date.now() / 60000) : 0, S.storage, PREF.autosend, PREF.speak]
+          ? [d.agents.map((a) => [a.id, a.name, a.team, a.enabled, a.requests_today]), d.requests, S.devices.map((x) => [x.id, x.name, x.role, x.revoked, x.expired, x.expires_at, x.me, when(x.last_seen_at)]), S.pair, S.minted && S.minted.id, d.version, d.me && d.me.expires_at ? Math.floor(Date.now() / 60000) : 0, S.storage, PREF.autosend, PREF.speak]
           : null;
     const sig = JSON.stringify([S.tab, S.tab === "settings" ? "" : S.rev, S.online, S.error, light, heavy]);
     if (!force && sig === S.sig) return;

@@ -1,7 +1,7 @@
 /* AI Office 웹앱. 밝고 따뜻한 채팅방 화면. 바깥 글꼴은 쓰지 않는다. 그림은 앱 아이콘, 에이전트 프로필 그림(avatars/), 방에 올린 파일의 미리 보기뿐이다. */
 :root {
   color-scheme: light;
-  --app-version: "0.5.0"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
+  --app-version: "0.5.1"; /* 이 파일의 판. app.js의 APP_VERSION과 같아야 한다. 설정 탭이 둘을 견준다 */
   --paper: #fffdf8; --bg: #f7f2ea; --sky: #dcebf6; --sky-ink: #47607a;
   --card: #ffffff; --ink: #2b2622; --sub: #6b6158; --line: #ece4d8; --soft: #f5efe6;
   --me: #ffe266; --sun: #ffd43b; --sun-deep: #e9a800; --sun-soft: #fff4c7;
@@ -70,6 +70,7 @@ button.icon:hover { background: var(--soft); }
 button.icon.on { background: var(--sun-soft); color: #7a5a00; }
 button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
 label { display: block; font-size: 13px; color: var(--sub); margin: 8px 0 4px; }
+select.short { width: auto; flex: none; min-width: 84px; }
 input, select, textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); color: var(--ink); font: inherit; }
 input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--sun-deep); padding: 0; }
 textarea { min-height: 70px; resize: vertical; }
@@ -222,6 +223,7 @@ ul.clamp li > span { -webkit-line-clamp: 2; }
 .bubble > .more { display: block; margin: 0; padding: 7px 0 3px; white-space: normal; }
 .bubble p:last-child { margin-bottom: 0; }
 .bubble .label { font-size: 12px; color: var(--sub); font-weight: 600; margin-bottom: 3px; display: flex; gap: 5px; align-items: center; flex-wrap: wrap; white-space: normal; }
+.bubble .label.keep { flex-wrap: nowrap; align-items: flex-start; word-break: keep-all; } .label.keep .ic { flex: none; margin-top: 2px; }
 /* 진행 글: 말풍선보다 가벼운 상태 줄 */
 .bubble.prog { background: rgba(255, 255, 255, .58); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .75); color: #3f4f5e; font-size: 13.5px; padding: 5px 12px 5px 6px; border-radius: 16px; display: flex; align-items: baseline; gap: 7px; }
 .bubble.prog .ptag { font-size: 11px; font-weight: 700; color: #1d62b8; background: #e1eefb; border-radius: 999px; padding: 1px 8px; flex: none; white-space: nowrap; }
@@ -232,11 +234,14 @@ ul.clamp li > span { -webkit-line-clamp: 2; }
 .bubble.card > .cardhead { margin: 0 0 10px; padding: 8px 14px; display: flex; align-items: center; gap: 8px; background: linear-gradient(180deg, #f4fbf7, #e9f6ef); border-bottom: 1px solid #d9eee2; font-size: 12.5px; }
 .cardhead .done { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--ok-ink); flex: none; }
 .cardhead .done .ic { width: 16px; height: 16px; padding: 3px; border-radius: 50%; background: var(--ok); color: #fff; stroke-width: 3.4; }
+.bubble.card > .cardhead.no { background: #fdf5e9; border-bottom-color: #f3e2c6; } .cardhead.no .done { color: var(--warn-ink); } .cardhead.no .done .ic { background: var(--warn-ink); }
+.bubble.card > .cardhead.sent { background: var(--soft); border-bottom-color: var(--line); } .cardhead.sent .done { color: var(--ink); } .cardhead.sent .done .ic { background: var(--sub); }
 .cardhead .what { flex: 1; min-width: 0; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cardhead .id { color: var(--sub); flex: none; font-variant-numeric: tabular-nums; }
 .bubble.card .title { font-size: 15.5px; }
 .bubble.card > .title, .bubble.card > ul, .bubble.card > .more { margin-left: 14px; margin-right: 14px; }
 .bubble.card ul { margin-top: 2px; margin-bottom: 6px; padding-left: 18px; }
+.bubble.card .foot button.primary { margin-left: auto; }
 .bubble.card .foot { font-size: 12px; color: var(--sub); margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 /* 토론: 최종안과 결론은 다른 글보다 눈에 띄게, 표는 작게 */
 .bubble.final { box-shadow: inset 0 0 0 1.5px #f2c125, var(--bubble-shadow); }
@@ -308,6 +313,7 @@ ul.clamp li > span { -webkit-line-clamp: 2; }
 .to { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 .msg:not(.me) .to { justify-content: flex-start; }
 .to .chip { font-size: 12px; line-height: 1.3; min-height: 28px; padding: 4px 11px; border: 0; box-shadow: inset 0 0 0 1px rgba(60, 75, 95, .1); border-radius: 999px; background: rgba(255, 255, 255, .78); color: #3f4f5e; white-space: nowrap; }
+.to .chip.warn { color: var(--warn-ink); font-weight: 600; } .to .chip.shut { display: inline-flex; align-items: center; gap: 3px; color: var(--bad-ink); } .to .chip.shut .ic { width: 12px; height: 12px; }
 .to .chip.ok { color: var(--ok-ink); } .to .chip.run { color: #1d62b8; font-weight: 600; } .to .chip.bad { color: var(--bad-ink); } .to .chip.off { color: var(--sub); text-decoration: line-through; }
 .more { background: none; border: 0; box-shadow: none; color: var(--link); padding: 8px 4px; margin: -4px 0; font-size: 13px; }
 .float { position: relative; height: 0; flex: none; z-index: 3; }
